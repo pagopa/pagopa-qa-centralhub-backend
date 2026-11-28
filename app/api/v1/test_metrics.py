@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from app.config import settings
 from app.deps import DbDep
 from app.messaging.producers.quality_gate import emit_quality_gate_completed
-from app.models.test_metrics import TestSuite, TestExecution, TestRun, FlakyScenario
+from app.models.test_metrics import RevisionResultEnum, TestSuite, TestExecution, TestRun, FlakyScenario
 from app.schemas.test_metrics import NrtDetailsObject, TestExecutionCreate, TestExecutionOut, FlakyScenarioIn, FlakyScenarioOut
 from app.schemas.test_metrics import TestSuiteOut, TestSuiteCreate, TestRunCreate, TestRunOut, NrtListObject, UpdateNrtsObject, NrtWithLatestRunOut
 from app.schemas.test_metrics import PendingRunsOut, TicketStatusRefreshOut
@@ -159,9 +159,19 @@ async def get_nrts(db: DbDep, test_object: Annotated[str| None, Query()] = None,
     origin: Annotated[str | None, Query()] = None,
     page: Annotated[int, Query(ge=1)] = 1,
     page_size: Annotated[int, Query(ge=1, le=100)] = 50,
+    revision_result: Annotated[RevisionResultEnum | None, Query()] = None,
+    ticket_status: Annotated[str | None, Query()] = None,
     ):
     try:
-        nrts, total = await test_metrics_svc.get_nrts(db, test_object, origin, page, page_size)
+        nrts, total = await test_metrics_svc.get_nrts(
+            db,
+            test_object,
+            origin,
+            page,
+            page_size,
+            revision_result=revision_result,
+            ticket_status=ticket_status,
+        )
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
