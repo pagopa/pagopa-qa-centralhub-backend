@@ -12,7 +12,7 @@ import pytest
 from sqlalchemy import delete, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.test_metrics import EnvEnum, TriggerTypeEnum
+from app.models.test_metrics import EnvEnum, RevisionResultEnum, TriggerTypeEnum
 from app.models.test_metrics import TestRun as RunModel
 from app.models.test_metrics import TestSuite as SuiteModel
 from app.services.nrt_ticket_status import normalize_issue_key, refresh_ticket_statuses
@@ -74,6 +74,7 @@ class Seed:
         product_status: str | None = None,
         qa_status: str | None = None,
         days_ago: float = 1,
+        revision_result: RevisionResultEnum | None = None,
     ) -> RunModel:
         if self.suite is None:
             self.suite = SuiteModel(
@@ -93,6 +94,7 @@ class Seed:
             qa_issue=qa,
             product_issue_status=product_status,
             qa_issue_status=qa_status,
+            revision_result=revision_result,
         )
         self.db.add(run)
         await self.db.commit()
