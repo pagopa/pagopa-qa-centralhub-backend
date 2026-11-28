@@ -11,6 +11,7 @@ from app.tasks import (
     recompute_flaky_scores,  # noqa: F401  (registers the task with celery_app)
     sync_ea,  # noqa: F401  (registers the task with celery_app)
     sync_gpd_position,  # noqa: F401  (registers the task with celery_app)
+    sync_nrt_ticket_status,  # noqa: F401  (registers the task with celery_app)
     sync_psp_fee,  # noqa: F401  (registers the task with celery_app)
     sync_sanp_health,  # noqa: F401  (registers the task with celery_app)
     sync_status_page,  # noqa: F401  (registers the task with celery_app)
@@ -54,6 +55,11 @@ celery_app.conf.beat_schedule = {
         "task": "app.tasks.sync_test_lifecycle_jira.refresh_jira",
         "schedule": settings.tl_jira_refresh_interval_s,
         "options": {"expires": settings.tl_jira_refresh_interval_s},
+    },
+    "refresh-nrt-ticket-status": {
+        "task": "app.tasks.sync_nrt_ticket_status.refresh_nrt_ticket_status",
+        "schedule": settings.nrt_ticket_refresh_interval_s,  # every 30 minutes
+        "options": {"expires": settings.nrt_ticket_refresh_interval_s},
     },
     "promote-test-lifecycle-running": {
         "task": "app.tasks.sync_test_lifecycle_nrt.promote_running",
