@@ -41,6 +41,7 @@ from app.tasks import (
     messaging,  # noqa: E402, F401
     recompute_flaky_scores,  # noqa: E402, F401
     sync_ea,  # noqa: E402, F401
+    sync_nrt_ticket_status,  # noqa: E402, F401
     sync_sanp_health,  # noqa: E402, F401
     sync_status_page,  # noqa: E402, F401
     sync_test_lifecycle,  # noqa: E402, F401

@@ -211,3 +211,8 @@ class PendingRunsOut(BaseModel):
     total: int
     nrt: int
     qg: int
+
+
+class TicketStatusRefreshOut(BaseModel):
+    checked: int
+    updated: int
