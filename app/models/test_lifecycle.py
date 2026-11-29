@@ -74,6 +74,34 @@ class TlIssueStatus(str, enum.Enum):
     RESOLVED = "resolved"
 
 
+class TlDocumentKind(str, enum.Enum):
+    BRD = "brd"
+    SRS = "srs"
+
+
+class TlRequirementKind(str, enum.Enum):
+    BRD = "brd"
+    SRS = "srs"
+
+
+class TlRequirementImportance(str, enum.Enum):
+    MUST = "must"
+    SHOULD = "should"
+    COULD = "could"
+    WONT = "wont"
+
+
+class TlRequirementOrigin(str, enum.Enum):
+    DOCUMENT = "document"
+    MANUAL = "manual"
+
+
+class TlRequirementDocState(str, enum.Enum):
+    IN_SYNC = "in_sync"
+    CHANGED = "changed"
+    MISSING_IN_DOCUMENT = "missing_in_document"
+
+
 def _enum(cls: type[enum.Enum], name: str) -> ENUM:
     return ENUM(
         cls,
@@ -90,6 +118,11 @@ tl_scenario_kind_enum = _enum(TlScenarioKind, "tl_scenario_kind")
 tl_polarity_enum = _enum(TlPolarity, "tl_polarity")
 tl_issue_kind_enum = _enum(TlIssueKind, "tl_issue_kind")
 tl_issue_status_enum = _enum(TlIssueStatus, "tl_issue_status")
+tl_document_kind_enum = _enum(TlDocumentKind, "tl_document_kind")
+tl_requirement_kind_enum = _enum(TlRequirementKind, "tl_requirement_kind")
+tl_requirement_importance_enum = _enum(TlRequirementImportance, "tl_requirement_importance")
+tl_requirement_origin_enum = _enum(TlRequirementOrigin, "tl_requirement_origin")
+tl_requirement_doc_state_enum = _enum(TlRequirementDocState, "tl_requirement_doc_state")
 
 
 def _uuid_pk() -> Mapped[uuid.UUID]:
@@ -110,6 +143,16 @@ class TlScope(Base):
     __tablename__ = "tl_scopes"
     __table_args__ = (
         Index("uq_tl_scopes_code_lower", text("lower(code)"), unique=True),
+        Index(
+            "uq_tl_scopes_requirement_prefix_lower",
+            text("lower(requirement_prefix)"),
+            unique=True,
+            postgresql_where=text("requirement_prefix IS NOT NULL"),
+        ),
+        CheckConstraint(
+            "reference_env IS NULL OR reference_env IN ('DEV', 'UAT', 'PROD')",
+            name="ck_tl_scopes_reference_env",
+        ),
         {"schema": SCHEMA},
     )
 
@@ -121,11 +164,123 @@ class TlScope(Base):
     owner_team: Mapped[str | None] = mapped_column(String(255))
     jira_qa_epic_key: Mapped[str | None] = mapped_column(String(32))
     jira_component: Mapped[str | None] = mapped_column(String(100))
+    # requirement ids of the initiative start with it (`PFM-1` -> `PFM-1_BRD_03`)
+    requirement_prefix: Mapped[str | None] = mapped_column(String(32))
+    # environment used for the traceability results; None = highest of PROD, UAT, DEV with results
+    reference_env: Mapped[str | None] = mapped_column(String(8))
     next_feature_number: Mapped[int] = mapped_column(
         Integer, nullable=False, default=1, server_default="1"
     )
     created_at: Mapped[datetime] = _created_at()
     updated_at: Mapped[datetime] = _updated_at()
+
+
+class TlRequirementDocument(Base):
+    """A Confluence BRD or SRS page the requirements of a scope are imported from."""
+
+    __tablename__ = "tl_requirement_documents"
+    __table_args__ = (Index("ix_tl_requirement_documents_scope", "scope_id"), {"schema": SCHEMA})
+
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    scope_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey(f"{SCHEMA}.tl_scopes.id", ondelete="CASCADE"), nullable=False
+    )
+    kind: Mapped[TlDocumentKind] = mapped_column(tl_document_kind_enum, nullable=False)
+    url: Mapped[str] = mapped_column(String(1024), nullable=False)
+    confluence_page_id: Mapped[str | None] = mapped_column(String(32))
+    title: Mapped[str | None] = mapped_column(String(500))
+    doc_version: Mapped[int | None] = mapped_column(Integer)
+    last_synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_synced_by: Mapped[str | None] = mapped_column(String(255))
+    created_at: Mapped[datetime] = _created_at()
+
+
+class TlRequirement(Base):
+    """A BRD or SRS requirement. `code` is the string used as the scenario tag."""
+
+    __tablename__ = "tl_requirements"
+    __table_args__ = (
+        Index("uq_tl_requirements_code_lower", text("lower(code)"), unique=True),
+        Index("ix_tl_requirements_scope", "scope_id"),
+        {"schema": SCHEMA},
+    )
+
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    scope_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey(f"{SCHEMA}.tl_scopes.id", ondelete="CASCADE"), nullable=False
+    )
+    document_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey(f"{SCHEMA}.tl_requirement_documents.id", ondelete="SET NULL")
+    )
+    kind: Mapped[TlRequirementKind] = mapped_column(tl_requirement_kind_enum, nullable=False)
+    code: Mapped[str] = mapped_column(String(64), nullable=False)
+    # the id as written in the document (it differs from `code` when the id is not standard)
+    doc_ref: Mapped[str | None] = mapped_column(String(128))
+    title: Mapped[str] = mapped_column(String(500), nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False, default="", server_default="")
+    notes: Mapped[str] = mapped_column(Text, nullable=False, default="", server_default="")
+    importance: Mapped[TlRequirementImportance] = mapped_column(
+        tl_requirement_importance_enum,
+        nullable=False,
+        default=TlRequirementImportance.SHOULD,
+    )
+    req_type: Mapped[str | None] = mapped_column(String(2))
+    jira_issue: Mapped[str | None] = mapped_column(String(64))
+    origin: Mapped[TlRequirementOrigin] = mapped_column(
+        tl_requirement_origin_enum, nullable=False, default=TlRequirementOrigin.MANUAL
+    )
+    doc_state: Mapped[TlRequirementDocState | None] = mapped_column(
+        tl_requirement_doc_state_enum
+    )
+    content_hash: Mapped[str | None] = mapped_column(String(64))
+    testable: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=text("true")
+    )
+    waiver_reason: Mapped[str | None] = mapped_column(Text)
+    review_needed: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    created_at: Mapped[datetime] = _created_at()
+    updated_at: Mapped[datetime] = _updated_at()
+
+
+class TlRequirementLink(Base):
+    """An SRS requirement derives from a BRD requirement (many to many)."""
+
+    __tablename__ = "tl_requirement_links"
+    __table_args__ = (
+        UniqueConstraint("srs_id", "brd_id", name="uq_tl_requirement_links_pair"),
+        {"schema": SCHEMA},
+    )
+
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    srs_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey(f"{SCHEMA}.tl_requirements.id", ondelete="CASCADE"), nullable=False
+    )
+    brd_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey(f"{SCHEMA}.tl_requirements.id", ondelete="CASCADE"), nullable=False
+    )
+
+
+class TlRequirementSync(Base):
+    """One synchronisation of a document and what it changed."""
+
+    __tablename__ = "tl_requirement_syncs"
+    __table_args__ = (Index("ix_tl_requirement_syncs_scope", "scope_id"), {"schema": SCHEMA})
+
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    scope_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey(f"{SCHEMA}.tl_scopes.id", ondelete="CASCADE"), nullable=False
+    )
+    document_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey(f"{SCHEMA}.tl_requirement_documents.id", ondelete="SET NULL")
+    )
+    actor: Mapped[str] = mapped_column(String(255), nullable=False)
+    diff: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb")
+    )
+    acknowledged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = _created_at()
 
 
 class TlFeature(Base):

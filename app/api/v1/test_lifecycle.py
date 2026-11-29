@@ -98,6 +98,16 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
+def _prefix_conflict() -> HTTPException:
+    return HTTPException(
+        status_code=409,
+        detail={
+            "code": "scope_prefix_conflict",
+            "message": "Esiste già un ambito con questo prefisso requisiti",
+        },
+    )
+
+
 @router.get("/scopes", response_model=list[TlScopeOut])
 async def list_scopes(db: DbDep) -> list[TlScopeOut]:
     return await scopes_svc.list_scopes(db)
@@ -115,6 +125,8 @@ async def create_scope(body: TlScopeCreate, db: DbDep) -> TlScopeOut:
                 "message": "Esiste già un ambito con questo codice",
             },
         ) from exc
+    except scopes_svc.ScopePrefixConflictError as exc:
+        raise _prefix_conflict() from exc
     except (jira_tasks_svc.JiraIssueNotFound, jira_tasks_svc.JiraNotAnEpic) as exc:
         raise _translate(exc) from exc
     return await scopes_svc.get_scope_out(db, scope)
@@ -132,6 +144,16 @@ async def update_scope(scope_id: uuid.UUID, body: TlScopeUpdate, db: DbDep) -> T
         raise HTTPException(status_code=404, detail="Ambito non trovato") from exc
     except (scopes_svc.ScopeCodeBlockedError, rekey_svc.MigrationRunningError) as exc:
         raise _translate(exc) from exc
+    except scopes_svc.ScopePrefixConflictError as exc:
+        raise _prefix_conflict() from exc
+    except scopes_svc.ScopePrefixFrozenError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "scope_prefix_frozen",
+                "message": "Il prefisso non si può cambiare: l'ambito ha già dei requisiti",
+            },
+        ) from exc
     except scopes_svc.ScopeCodeConflictError as exc:
         raise HTTPException(
             status_code=409,

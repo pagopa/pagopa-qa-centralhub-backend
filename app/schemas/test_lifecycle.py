@@ -61,6 +61,33 @@ def _check_epic_key(value: str | None) -> str | None:
     return value
 
 
+_PREFIX_RE = re.compile(r"^[A-Za-z0-9]+-\d+$")
+_REFERENCE_ENVS = ("DEV", "UAT", "PROD")
+
+
+def _check_requirement_prefix(value: str | None) -> str | None:
+    """Initiative prefix of the requirement ids (`PFM-1`); empty clears it."""
+    if value is None:
+        return None
+    value = value.strip()
+    if not value:
+        return None
+    if len(value) > 32 or not _PREFIX_RE.match(value):
+        raise ValueError("Prefisso non valido: atteso formato come PFM-1")
+    return value
+
+
+def _check_reference_env(value: str | None) -> str | None:
+    if value is None:
+        return None
+    value = value.strip().upper()
+    if not value:
+        return None
+    if value not in _REFERENCE_ENVS:
+        raise ValueError("Ambiente di riferimento non valido: DEV, UAT o PROD")
+    return value
+
+
 def _check_component(value: str | None) -> str | None:
     if value is None:
         return None
@@ -78,10 +105,14 @@ class TlScopeCreate(BaseModel):
     owner_team: str | None = None
     jira_qa_epic_key: str | None = None
     jira_component: str | None = None
+    requirement_prefix: str | None = None
+    reference_env: str | None = None
 
     _validate_code = field_validator("code")(_check_scope_code)
     _validate_epic = field_validator("jira_qa_epic_key")(_check_epic_key)
     _validate_component = field_validator("jira_component")(_check_component)
+    _validate_prefix = field_validator("requirement_prefix")(_check_requirement_prefix)
+    _validate_env = field_validator("reference_env")(_check_reference_env)
 
 
 class TlScopeUpdate(BaseModel):
@@ -92,9 +123,13 @@ class TlScopeUpdate(BaseModel):
     owner_team: str | None = None
     jira_qa_epic_key: str | None = None
     jira_component: str | None = None
+    requirement_prefix: str | None = None
+    reference_env: str | None = None
 
     _validate_epic = field_validator("jira_qa_epic_key")(_check_epic_key)
     _validate_component = field_validator("jira_component")(_check_component)
+    _validate_prefix = field_validator("requirement_prefix")(_check_requirement_prefix)
+    _validate_env = field_validator("reference_env")(_check_reference_env)
 
     @field_validator("code")
     @classmethod
@@ -149,6 +184,8 @@ class TlScopeOut(BaseModel):
     owner_team: str | None = None
     jira_qa_epic_key: str | None = None
     jira_component: str | None = None
+    requirement_prefix: str | None = None
+    reference_env: str | None = None
     next_feature_number: int
     created_at: datetime
     updated_at: datetime
@@ -972,3 +1009,213 @@ class TlJiraDeleteResult(BaseModel):
 class TlDeleteResult(BaseModel):
     deleted_features: int
     jira_results: list[TlJiraDeleteResult]
+
+
+# ── Requirements traceability ─────────────────────────────────────────────────
+
+RequirementKindLit = Literal["brd", "srs"]
+RequirementImportanceLit = Literal["must", "should", "could", "wont"]
+
+
+class TlRequirementCreate(BaseModel):
+    kind: RequirementKindLit
+    code: str
+    title: str
+    description: str = ""
+    notes: str = ""
+    importance: RequirementImportanceLit = "should"
+    req_type: Literal["F", "NF"] | None = None
+    jira_issue: str | None = None
+
+    @field_validator("title")
+    @classmethod
+    def _title(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("Il titolo non può essere vuoto")
+        return value[:500]
+
+
+class TlRequirementUpdate(BaseModel):
+    code: str | None = None
+    title: str | None = None
+    description: str | None = None
+    notes: str | None = None
+    importance: RequirementImportanceLit | None = None
+    req_type: Literal["F", "NF"] | None = None
+    jira_issue: str | None = None
+
+    @field_validator("title")
+    @classmethod
+    def _title(cls, value: str | None) -> str | None:
+        if value is None:
+            raise ValueError("Il titolo non può essere nullo")
+        value = value.strip()
+        if not value:
+            raise ValueError("Il titolo non può essere vuoto")
+        return value[:500]
+
+
+class TlRequirementLinkSet(BaseModel):
+    ids: list[uuid.UUID]
+
+
+class TlWaive(BaseModel):
+    testable: bool
+    reason: str | None = None
+
+
+class TlRequirementOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    scope_id: uuid.UUID
+    document_id: uuid.UUID | None = None
+    kind: RequirementKindLit
+    code: str
+    doc_ref: str | None = None
+    title: str
+    description: str
+    notes: str
+    importance: RequirementImportanceLit
+    req_type: str | None = None
+    jira_issue: str | None = None
+    origin: Literal["document", "manual"]
+    doc_state: Literal["in_sync", "changed", "missing_in_document"] | None = None
+    testable: bool
+    waiver_reason: str | None = None
+    review_needed: bool
+    nonstandard_code: bool = False
+    brd_ids: list[uuid.UUID] = []
+    srs_ids: list[uuid.UUID] = []
+
+
+class TlDocumentCreate(BaseModel):
+    kind: Literal["brd", "srs"]
+    url: str
+    actor_email: str | None = None
+
+
+class TlSyncRequest(BaseModel):
+    actor_email: str | None = None
+
+
+class TlDocumentOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    scope_id: uuid.UUID
+    kind: Literal["brd", "srs"]
+    url: str
+    confluence_page_id: str | None = None
+    title: str | None = None
+    doc_version: int | None = None
+    last_synced_at: datetime | None = None
+    last_synced_by: str | None = None
+    requirement_count: int = 0
+
+
+class TlSyncDiff(BaseModel):
+    added: list[str] = []
+    changed: list[dict[str, Any]] = []
+    removed: list[str] = []
+
+
+class TlSyncOut(BaseModel):
+    id: uuid.UUID
+    scope_id: uuid.UUID
+    document_id: uuid.UUID | None = None
+    actor: str
+    created_at: datetime
+    acknowledged_at: datetime | None = None
+    diff: TlSyncDiff
+    warnings: list[str] = []
+
+
+class TlLinkSuggestion(BaseModel):
+    srs_id: uuid.UUID
+    srs_code: str
+    brd_id: uuid.UUID
+    brd_code: str
+
+
+class TlTraceScenario(BaseModel):
+    scenario_id: uuid.UUID
+    scenario_tag: str
+    title: str
+    feature_id: uuid.UUID
+    feature_code: str
+    feature_title: str
+    feature_status: str
+    test_type: str | None = None
+    status_tag: str
+    flaky: bool = False
+    published: bool
+    # last result in the selected environment: PASSED | FAILED | BROKEN | None (not run)
+    result: str | None = None
+    run_id: uuid.UUID | None = None
+    run_at: datetime | None = None
+    allure_url: str | None = None
+    via_srs: str | None = None  # code of the SRS the scenario is tagged with (BRD rows only)
+
+
+class TlTraceExternal(BaseModel):
+    name: str | None = None
+    status: str
+    run_id: uuid.UUID | None = None
+    run_at: datetime | None = None
+    allure_url: str | None = None
+
+
+class TlTraceResult(BaseModel):
+    state: Literal["green", "amber", "red", "grey"]
+    satisfaction: float | None = None
+    passed: int = 0
+    total: int = 0
+    external: list[TlTraceExternal] = []
+
+
+class TlTraceRequirement(TlRequirementOut):
+    coverage: Literal["none", "planned", "hollow", "covered"] = "none"
+    test_types: list[str] = []
+    scenarios: list[TlTraceScenario] = []
+    result: TlTraceResult
+    srs_covered: int | None = None
+    srs_total: int | None = None
+    brd_codes: list[str] = []
+    srs_codes: list[str] = []
+
+
+class TlRadarFinding(BaseModel):
+    kind: str
+    code: str
+    requirement_id: uuid.UUID | None = None
+    message: str
+
+
+class TlImportanceCount(BaseModel):
+    total: int = 0
+    covered_green: int = 0
+
+
+class TlTraceCard(BaseModel):
+    scope_id: uuid.UUID
+    code: str
+    name: str
+    prefix: str
+    brd_count: int
+    srs_count: int
+    readiness: float | None = None
+    by_importance: dict[str, TlImportanceCount] = {}
+    test_types: dict[str, int] = {}
+    radar_count: int = 0
+    unacknowledged_sync: bool = False
+    env: str | None = None
+
+
+class TlTraceDetail(TlTraceCard):
+    environments_available: list[str] = []
+    documents: list[TlDocumentOut] = []
+    last_sync: TlSyncOut | None = None
+    requirements: list[TlTraceRequirement] = []
+    radar: list[TlRadarFinding] = []

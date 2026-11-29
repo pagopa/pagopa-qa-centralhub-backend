@@ -6,7 +6,7 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.test_lifecycle import TlFeature, TlFeatureStatus, TlScope
+from app.models.test_lifecycle import TlFeature, TlFeatureStatus, TlRequirement, TlScope
 from app.schemas.test_lifecycle import TlScopeCreate, TlScopeOut, TlScopeUpdate
 from app.services.test_lifecycle import history, jira_tasks, nrt
 from app.services.test_lifecycle.advisory_lock import try_advisory_lock
@@ -25,6 +25,14 @@ class ScopeNotFoundError(Exception):
 
 class ScopeCodeConflictError(Exception):
     pass
+
+
+class ScopePrefixConflictError(Exception):
+    pass
+
+
+class ScopePrefixFrozenError(Exception):
+    """The requirement prefix cannot change once the scope has requirements."""
 
 
 class ScopeCodeBlockedError(Exception):
@@ -116,6 +124,14 @@ async def create_scope(db: AsyncSession, data: TlScopeCreate) -> TlScope:
     await jira_tasks.verify_keys({"epic": data.jira_qa_epic_key}, epics={"epic"})
     if await _code_taken(db, data.code) or await code_held_by_aliases(db, data.code):
         raise ScopeCodeConflictError(data.code)
+    if data.requirement_prefix is not None and (
+        await db.execute(
+            select(TlScope.id).where(
+                func.lower(TlScope.requirement_prefix) == data.requirement_prefix.lower()
+            )
+        )
+    ).first():
+        raise ScopePrefixConflictError(data.requirement_prefix)
     scope = TlScope(**data.model_dump())
     db.add(scope)
     try:
@@ -143,6 +159,7 @@ async def update_scope(db: AsyncSession, scope_id: uuid.UUID, data: TlScopeUpdat
     if scope is None:
         raise ScopeNotFoundError(str(scope_id))
     changes = data.model_dump(exclude_unset=True)
+    await _check_prefix_change(db, scope, changes)
     new_code = changes.get("code")
     renamed = new_code is not None and new_code != scope.code
     if not renamed:
@@ -164,6 +181,29 @@ async def update_scope(db: AsyncSession, scope_id: uuid.UUID, data: TlScopeUpdat
     await _rename_code(db, scope, changes)
     await db.refresh(scope)
     return scope
+
+
+async def _check_prefix_change(db: AsyncSession, scope: TlScope, changes: dict) -> None:
+    """Validates a change of the requirement prefix (called under the scope row lock)."""
+    if "requirement_prefix" not in changes:
+        return
+    new = changes["requirement_prefix"]
+    old = scope.requirement_prefix
+    if (new or "").lower() == (old or "").lower():
+        changes.pop("requirement_prefix")
+        return
+    existing = select(TlRequirement.id).where(TlRequirement.scope_id == scope.id).limit(1)
+    has_requirements = (await db.execute(existing)).first() is not None
+    if has_requirements:
+        await db.rollback()
+        raise ScopePrefixFrozenError(old or "")
+    if new is not None:
+        same_prefix = select(TlScope.id).where(
+            func.lower(TlScope.requirement_prefix) == new.lower(), TlScope.id != scope.id
+        )
+        if (await db.execute(same_prefix.limit(1))).first() is not None:
+            await db.rollback()
+            raise ScopePrefixConflictError(new)
 
 
 async def _rename_code(db: AsyncSession, scope: TlScope, changes: dict) -> None:
