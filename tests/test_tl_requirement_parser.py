@@ -89,3 +89,73 @@ def test_a_brd_page_is_not_an_srs_page():
 def test_an_srs_page_is_not_a_brd_page():
     with pytest.raises(RequirementParseError):
         parse_requirements_page(_page("srs_filled.xhtml"), "brd")
+
+
+def _brd_with_importance(cell_html: str) -> str:
+    return (
+        "<table><tbody><tr><th></th><th>Business Requirement</th><th>Description</th>"
+        "<th>Importance</th></tr>"
+        f"<tr><td><h5>PFM-1_BRD_01</h5></td><td>Titolo</td><td>Testo</td><td>{cell_html}</td></tr>"
+        "</tbody></table>"
+    )
+
+
+_STATUS_MACRO = (
+    '<ac:structured-macro ac:name="status" ac:schema-version="1" ac:macro-id="m1">'
+    '<ac:parameter ac:name="title">MUST have</ac:parameter>'
+    '<ac:parameter ac:name="colour">Red</ac:parameter></ac:structured-macro>'
+)
+_STATUS_ADF = (
+    '<ac:adf-extension><ac:adf-node type="status">'
+    '<ac:adf-attribute key="text">MUST have</ac:adf-attribute>'
+    '<ac:adf-attribute key="color">red</ac:adf-attribute>'
+    '<ac:adf-attribute key="localId">0c1d2e3f-aaaa-bbbb-cccc-1234567890ab</ac:adf-attribute>'
+    '<ac:adf-attribute key="style">bold</ac:adf-attribute></ac:adf-node>'
+    '<ac:adf-fallback><span class="status-macro aui-lozenge">MUST have</span></ac:adf-fallback>'
+    "</ac:adf-extension>"
+)
+_STATUS_SPAN = '<span data-type="status" data-color="red" data-status-style="bold">MUST have</span>'
+
+
+@pytest.mark.parametrize(
+    "cell",
+    [
+        pytest.param(f"<p>{_STATUS_MACRO}</p>", id="status-macro"),
+        pytest.param(f"<p>{_STATUS_ADF}</p>", id="adf-status"),
+        pytest.param(f"<p>{_STATUS_SPAN}</p>", id="status-span"),
+        pytest.param("<p>MUST have</p>", id="plain-text"),
+    ],
+)
+def test_importance_is_read_from_a_status_lozenge_in_every_storage_form(cell):
+    result = parse_requirements_page(_brd_with_importance(cell), "brd")
+    assert result.requirements[0].importance == "must"
+    assert result.warnings == []
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("MUST HAVE", "must"),
+        ("MUST-HAVE", "must"),
+        ("must_have", "must"),
+        ("Must Have", "must"),
+        ("MUST", "must"),
+        ("Should have", "should"),
+        ("SHOULD-HAVE", "should"),
+        ("Could have", "could"),
+        ("COULD", "could"),
+        ("Won't have", "wont"),
+        ("WON’T HAVE", "wont"),
+        ("WONT-HAVE", "wont"),
+        ("Will not have", "wont"),
+    ],
+)
+def test_importance_accepts_spaces_hyphens_underscores_and_any_case(text, expected):
+    result = parse_requirements_page(_brd_with_importance(f"<p>{text}</p>"), "brd")
+    assert result.requirements[0].importance == expected
+
+
+def test_a_missing_importance_is_reported_not_silently_defaulted():
+    result = parse_requirements_page(_brd_with_importance("<p></p>"), "brd")
+    assert result.requirements[0].importance is None
+    assert any("PFM-1_BRD_01" in w and "importanza" in w.lower() for w in result.warnings)

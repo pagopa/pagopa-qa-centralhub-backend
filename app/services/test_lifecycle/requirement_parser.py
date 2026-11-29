@@ -67,7 +67,42 @@ class ParseResult:
     warnings: list[str] = field(default_factory=list)
 
 
+def _plain(node: _Node) -> str:
+    return "".join(c if isinstance(c, str) else _plain(c) for c in node.children).strip()
+
+
+def _status_text(node: _Node) -> str | None:
+    """Text of a status lozenge, in the three ways Confluence stores it, else None."""
+    if node.tag == "ac:structured-macro" and node.attrs.get("ac:name") == "status":
+        for child in node.children:
+            if isinstance(child, _Node) and child.attrs.get("ac:name") == "title":
+                return _plain(child)
+        return ""
+    if node.tag == "ac:adf-node" and node.attrs.get("type") == "status":
+        for child in node.children:
+            if isinstance(child, _Node) and child.attrs.get("key") == "text":
+                return _plain(child)
+        return ""
+    return None
+
+
 def _collect(node: _Node, out: list[str]) -> None:
+    status = _status_text(node)
+    if status is not None:
+        out.append(status)
+        return
+    if node.tag == "ac:adf-extension":
+        # the new editor wraps its nodes: a status carries its own text; for anything else only the
+        # fallback holds readable text (the node's attributes are metadata, not content)
+        inner = next((n for n in node.find_all("ac:adf-node") if _status_text(n) is not None), None)
+        if inner is not None:
+            out.append(_status_text(inner) or "")
+            return
+        for child in node.children:
+            if isinstance(child, _Node) and child.tag == "ac:adf-fallback":
+                for grand in child.children:
+                    out.append(grand) if isinstance(grand, str) else _collect(grand, out)
+        return
     block = node.tag in _BLOCK_TAGS
     if block:
         out.append("\n")
@@ -76,7 +111,7 @@ def _collect(node: _Node, out: list[str]) -> None:
     for child in node.children:
         if isinstance(child, str):
             out.append(child)
-        elif child.tag != "ac:parameter":
+        elif child.tag not in ("ac:parameter", "ac:adf-attribute"):
             _collect(child, out)
     if block:
         out.append("\n")
@@ -179,7 +214,9 @@ def _parse_rows(rows: list[list[_Node]], cols: dict[str, int], kind: str) -> Par
         seen.add(ref.casefold())
         raw_importance = _line(_cell(cells, cols, "importance"))
         importance = _importance(raw_importance)
-        if raw_importance and importance is None:
+        if not raw_importance:
+            result.warnings.append(f"{ref}: importanza mancante")
+        elif importance is None:
             result.warnings.append(f"{ref}: importanza non riconosciuta «{raw_importance}»")
         notes = _rich(_cell(cells, cols, "notes"))
         if kind == "brd":
