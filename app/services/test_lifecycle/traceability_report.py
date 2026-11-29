@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.test_lifecycle import TlRequirementSync, TlScope
 from app.schemas.test_lifecycle import (
+    TlContributingScope,
     TlImportanceCount,
     TlRadarFinding,
     TlTraceCard,
@@ -103,6 +104,7 @@ async def build_detail(
                     run_at=got.run_at if got else None,
                     allure_url=got.allure_url if got else None,
                     via_srs=via,
+                    scope_code=ref.scope_code or None,
                 )
             )
         rows.append(
@@ -148,8 +150,16 @@ async def build_detail(
         )
     ).first()
     card = _card(scope, rows, results.env, len(radar), open_syncs is not None)
+    contributors = (
+        await db.execute(
+            select(TlScope).where(TlScope.requirement_scope_id == scope_id).order_by(TlScope.code)
+        )
+    ).scalars()
     return TlTraceDetail(
         **card.model_dump(),
+        contributing_scopes=[
+            TlContributingScope(id=c.id, code=c.code, name=c.name) for c in contributors
+        ],
         environments_available=results.envs,
         documents=documents,
         last_sync=syncs[0] if syncs else None,

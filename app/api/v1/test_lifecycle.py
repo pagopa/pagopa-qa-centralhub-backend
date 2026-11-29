@@ -98,6 +98,12 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
+def _link_invalid(exc: scopes_svc.ScopeLinkError) -> HTTPException:
+    return HTTPException(
+        status_code=409, detail={"code": "scope_link_invalid", "message": exc.message}
+    )
+
+
 def _prefix_conflict() -> HTTPException:
     return HTTPException(
         status_code=409,
@@ -127,6 +133,8 @@ async def create_scope(body: TlScopeCreate, db: DbDep) -> TlScopeOut:
         ) from exc
     except scopes_svc.ScopePrefixConflictError as exc:
         raise _prefix_conflict() from exc
+    except scopes_svc.ScopeLinkError as exc:
+        raise _link_invalid(exc) from exc
     except (jira_tasks_svc.JiraIssueNotFound, jira_tasks_svc.JiraNotAnEpic) as exc:
         raise _translate(exc) from exc
     return await scopes_svc.get_scope_out(db, scope)
@@ -146,6 +154,8 @@ async def update_scope(scope_id: uuid.UUID, body: TlScopeUpdate, db: DbDep) -> T
         raise _translate(exc) from exc
     except scopes_svc.ScopePrefixConflictError as exc:
         raise _prefix_conflict() from exc
+    except scopes_svc.ScopeLinkError as exc:
+        raise _link_invalid(exc) from exc
     except scopes_svc.ScopePrefixFrozenError as exc:
         raise HTTPException(
             status_code=409,

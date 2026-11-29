@@ -107,6 +107,7 @@ class TlScopeCreate(BaseModel):
     jira_component: str | None = None
     requirement_prefix: str | None = None
     reference_env: str | None = None
+    requirement_scope_id: uuid.UUID | None = None
 
     _validate_code = field_validator("code")(_check_scope_code)
     _validate_epic = field_validator("jira_qa_epic_key")(_check_epic_key)
@@ -125,6 +126,7 @@ class TlScopeUpdate(BaseModel):
     jira_component: str | None = None
     requirement_prefix: str | None = None
     reference_env: str | None = None
+    requirement_scope_id: uuid.UUID | None = None
 
     _validate_epic = field_validator("jira_qa_epic_key")(_check_epic_key)
     _validate_component = field_validator("jira_component")(_check_component)
@@ -186,6 +188,7 @@ class TlScopeOut(BaseModel):
     jira_component: str | None = None
     requirement_prefix: str | None = None
     reference_env: str | None = None
+    requirement_scope_id: uuid.UUID | None = None
     next_feature_number: int
     created_at: datetime
     updated_at: datetime
@@ -1157,6 +1160,7 @@ class TlTraceScenario(BaseModel):
     run_at: datetime | None = None
     allure_url: str | None = None
     via_srs: str | None = None  # code of the SRS the scenario is tagged with (BRD rows only)
+    scope_code: str | None = None  # the scope holding the scenario (it can contribute to an initiative)
 
 
 class TlTraceExternal(BaseModel):
@@ -1213,7 +1217,14 @@ class TlTraceCard(BaseModel):
     env: str | None = None
 
 
+class TlContributingScope(BaseModel):
+    id: uuid.UUID
+    code: str
+    name: str
+
+
 class TlTraceDetail(TlTraceCard):
+    contributing_scopes: list[TlContributingScope] = []
     environments_available: list[str] = []
     documents: list[TlDocumentOut] = []
     last_sync: TlSyncOut | None = None
