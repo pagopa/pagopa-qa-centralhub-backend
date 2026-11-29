@@ -151,7 +151,11 @@ async def get_out(db: AsyncSession, requirement_id: uuid.UUID) -> TlRequirementO
 
 
 async def list_requirements(db: AsyncSession, scope_id: uuid.UUID) -> list[TlRequirementOut]:
+    """Requirements of the scope's initiative: its own, or those of the scope it points to."""
     scope = await _scope(db, scope_id)
+    if scope.requirement_scope_id is not None:
+        scope = await _scope(db, scope.requirement_scope_id)
+        scope_id = scope.id
     rows = (
         await db.execute(
             select(TlRequirement)

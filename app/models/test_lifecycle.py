@@ -153,6 +153,14 @@ class TlScope(Base):
             "reference_env IS NULL OR reference_env IN ('DEV', 'UAT', 'PROD')",
             name="ck_tl_scopes_reference_env",
         ),
+        CheckConstraint(
+            "requirement_scope_id IS NULL OR requirement_scope_id <> id",
+            name="ck_tl_scopes_requirement_scope_not_self",
+        ),
+        CheckConstraint(
+            "requirement_scope_id IS NULL OR requirement_prefix IS NULL",
+            name="ck_tl_scopes_pointer_without_prefix",
+        ),
         {"schema": SCHEMA},
     )
 
@@ -168,6 +176,11 @@ class TlScope(Base):
     requirement_prefix: Mapped[str | None] = mapped_column(String(32))
     # environment used for the traceability results; None = highest of PROD, UAT, DEV with results
     reference_env: Mapped[str | None] = mapped_column(String(8))
+    # this scope contributes its scenarios to the traceability of that initiative (a scope with a
+    # prefix); the two cannot be both: a scope is either an initiative or a contributor
+    requirement_scope_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey(f"{SCHEMA}.tl_scopes.id", ondelete="SET NULL")
+    )
     next_feature_number: Mapped[int] = mapped_column(
         Integer, nullable=False, default=1, server_default="1"
     )

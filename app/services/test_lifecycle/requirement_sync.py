@@ -41,6 +41,7 @@ from app.services.test_lifecycle.requirement_parser import (
     parse_requirements_page,
 )
 from app.services.test_lifecycle.requirements import CODE_RE
+from app.services.test_lifecycle.traceability import initiative_scope_ids
 
 _PAGE_ID_RE = re.compile(r"/pages/(\d+)(?:/|$|\?)")
 _PAGE_ID_QUERY_RE = re.compile(r"[?&]pageId=(\d+)")
@@ -225,18 +226,20 @@ def _code_for(parsed: ParsedRequirement, doc_kind: str, prefix: str) -> tuple[st
 
 
 async def _tagged_codes(db: AsyncSession, scope_id: uuid.UUID, codes: list[str]) -> set[str]:
-    """Lower-case requirement codes (among `codes`) carried by any scenario of the scope."""
+    """Lower-case requirement codes (among `codes`) carried by any scenario of the initiative
+    (its own scope and the scopes that contribute to it)."""
     if not codes:
         return set()
+    scope_ids = await initiative_scope_ids(db, scope_id)
     rows = await db.execute(
         text(
             "SELECT DISTINCT lower(t.v) FROM qachub.tl_scenario_contents c "
             "JOIN qachub.tl_scenarios s ON s.id = c.scenario_id "
             "JOIN qachub.tl_features f ON f.id = s.feature_id "
             "CROSS JOIN LATERAL jsonb_array_elements_text(c.extra_tags) AS t(v) "
-            "WHERE f.scope_id = :scope_id AND lower(t.v) = ANY(:codes)"
+            "WHERE f.scope_id = ANY(:scope_ids) AND lower(t.v) = ANY(:codes)"
         ),
-        {"scope_id": scope_id, "codes": [c.lower() for c in codes]},
+        {"scope_ids": scope_ids, "codes": [c.lower() for c in codes]},
     )
     return {r[0] for r in rows}
 

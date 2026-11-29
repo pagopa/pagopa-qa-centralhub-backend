@@ -48,6 +48,7 @@ class ScenarioRef:
     status_tag: str  # runnable | skip | broken | none
     flaky: bool
     published: bool  # the tag is in the published (merged) revision
+    scope_code: str = ""  # the scope holding the scenario (an initiative can span several)
 
     @property
     def implemented(self) -> bool:
@@ -59,6 +60,14 @@ def _status_tag(tags: list[str]) -> str:
     return next((s for s in STATUS_TAGS if s in lowered), "none")
 
 
+async def initiative_scope_ids(db: AsyncSession, scope_id: uuid.UUID) -> list[uuid.UUID]:
+    """The scope itself plus every scope that contributes its scenarios to it."""
+    contributors = (
+        await db.execute(select(TlScope.id).where(TlScope.requirement_scope_id == scope_id))
+    ).scalars()
+    return [scope_id, *contributors]
+
+
 async def collect_tagged_scenarios(
     db: AsyncSession, scope_id: uuid.UUID
 ) -> dict[str, list[ScenarioRef]]:
@@ -68,11 +77,15 @@ async def collect_tagged_scenarios(
     in the working revision is not. Tags that match no requirement are returned too (the radar
     uses them to find typos).
     """
+    scope_ids = await initiative_scope_ids(db, scope_id)
     features = list(
-        (await db.execute(select(TlFeature).where(TlFeature.scope_id == scope_id))).scalars()
+        (await db.execute(select(TlFeature).where(TlFeature.scope_id.in_(scope_ids)))).scalars()
     )
     if not features:
         return {}
+    scope_codes = dict(
+        (await db.execute(select(TlScope.id, TlScope.code).where(TlScope.id.in_(scope_ids)))).all()
+    )
     revision_ids = {
         rid
         for f in features
@@ -133,6 +146,7 @@ async def collect_tagged_scenarios(
                         status_tag=_status_tag(content.extra_tags or []),
                         flaky="flaky" in {t.lower() for t in content.extra_tags or []},
                         published=published,
+                        scope_code=scope_codes.get(feature.scope_id, ""),
                     )
         for (_, code), ref in seen.items():
             out.setdefault(code, []).append(ref)

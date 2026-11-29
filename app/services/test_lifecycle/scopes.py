@@ -35,6 +35,14 @@ class ScopePrefixFrozenError(Exception):
     """The requirement prefix cannot change once the scope has requirements."""
 
 
+class ScopeLinkError(Exception):
+    """The link to an initiative is not valid (`message` is shown to the user, in Italian)."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.message = message
+
+
 class ScopeCodeBlockedError(Exception):
     """The new code cannot be applied: some features cannot be adapted. `blocked` lists them."""
 
@@ -124,14 +132,18 @@ async def create_scope(db: AsyncSession, data: TlScopeCreate) -> TlScope:
     await jira_tasks.verify_keys({"epic": data.jira_qa_epic_key}, epics={"epic"})
     if await _code_taken(db, data.code) or await code_held_by_aliases(db, data.code):
         raise ScopeCodeConflictError(data.code)
-    if data.requirement_prefix is not None and (
-        await db.execute(
-            select(TlScope.id).where(
-                func.lower(TlScope.requirement_prefix) == data.requirement_prefix.lower()
+    if (
+        data.requirement_prefix is not None
+        and (
+            await db.execute(
+                select(TlScope.id).where(
+                    func.lower(TlScope.requirement_prefix) == data.requirement_prefix.lower()
+                )
             )
-        )
-    ).first():
+        ).first()
+    ):
         raise ScopePrefixConflictError(data.requirement_prefix)
+    await _check_link(db, None, data.model_dump(exclude_unset=True), prefix=data.requirement_prefix)
     scope = TlScope(**data.model_dump())
     db.add(scope)
     try:
@@ -160,6 +172,17 @@ async def update_scope(db: AsyncSession, scope_id: uuid.UUID, data: TlScopeUpdat
         raise ScopeNotFoundError(str(scope_id))
     changes = data.model_dump(exclude_unset=True)
     await _check_prefix_change(db, scope, changes)
+    if "requirement_scope_id" in changes or "requirement_prefix" in changes:
+        try:
+            await _check_link(
+                db,
+                scope,
+                changes,
+                prefix=changes.get("requirement_prefix", scope.requirement_prefix),
+            )
+        except ScopeLinkError:
+            await db.rollback()
+            raise
     new_code = changes.get("code")
     renamed = new_code is not None and new_code != scope.code
     if not renamed:
@@ -181,6 +204,44 @@ async def update_scope(db: AsyncSession, scope_id: uuid.UUID, data: TlScopeUpdat
     await _rename_code(db, scope, changes)
     await db.refresh(scope)
     return scope
+
+
+async def _check_link(
+    db: AsyncSession, scope: TlScope | None, changes: dict, *, prefix: str | None
+) -> None:
+    """Validates the link of a scope to an initiative (and the prefix it would have next to it).
+
+    A scope is an initiative (it has a prefix) or a contributor (it points to one), never both;
+    the target must be an initiative that does not point elsewhere; an initiative in use cannot lose
+    its prefix. `prefix` is the prefix the scope will have after the change.
+    """
+    target_id = changes.get("requirement_scope_id", scope.requirement_scope_id if scope else None)
+    if target_id is not None:
+        if scope is not None and target_id == scope.id:
+            raise ScopeLinkError("Un ambito non può puntare a se stesso")
+        target = await db.get(TlScope, target_id)
+        if target is None or not target.requirement_prefix:
+            raise ScopeLinkError("L'ambito scelto non è un'iniziativa: manca il prefisso requisiti")
+        if target.requirement_scope_id is not None:
+            raise ScopeLinkError("L'ambito scelto punta già a un'altra iniziativa")
+        if prefix:
+            raise ScopeLinkError(
+                "Un ambito con un prefisso requisiti proprio non può puntare a un'altra iniziativa"
+            )
+    if scope is not None:
+        pointed_at = (
+            await db.execute(
+                select(TlScope.id).where(TlScope.requirement_scope_id == scope.id).limit(1)
+            )
+        ).first() is not None
+        if pointed_at and not prefix:
+            raise ScopeLinkError(
+                "Altri ambiti puntano a questa iniziativa: tolgi prima i collegamenti"
+            )
+        if pointed_at and target_id is not None:
+            raise ScopeLinkError(
+                "Altri ambiti puntano a questo ambito: non può puntare a sua volta"
+            )
 
 
 async def _check_prefix_change(db: AsyncSession, scope: TlScope, changes: dict) -> None:
