@@ -6,9 +6,9 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.test_lifecycle import TlFeature, TlFeatureStatus, TlRequirement, TlScope
+from app.models.test_lifecycle import TlFeature, TlFeatureStatus, TlScope
 from app.schemas.test_lifecycle import TlScopeCreate, TlScopeOut, TlScopeUpdate
-from app.services.test_lifecycle import history, jira_tasks, nrt
+from app.services.test_lifecycle import history, jira_tasks, nrt, test_objects
 from app.services.test_lifecycle.advisory_lock import try_advisory_lock
 from app.services.test_lifecycle.alias_guard import code_held_by_aliases
 from app.services.test_lifecycle.deletable import undeletable_clause
@@ -25,22 +25,6 @@ class ScopeNotFoundError(Exception):
 
 class ScopeCodeConflictError(Exception):
     pass
-
-
-class ScopePrefixConflictError(Exception):
-    pass
-
-
-class ScopePrefixFrozenError(Exception):
-    """The requirement prefix cannot change once the scope has requirements."""
-
-
-class ScopeLinkError(Exception):
-    """The link to an initiative is not valid (`message` is shown to the user, in Italian)."""
-
-    def __init__(self, message: str) -> None:
-        super().__init__(message)
-        self.message = message
 
 
 class ScopeCodeBlockedError(Exception):
@@ -94,9 +78,11 @@ def to_out(
     scope: TlScope,
     counts: tuple[dict[str, int], int] | None = None,
     deletable: bool = True,
+    test_object: str | None = None,
 ) -> TlScopeOut:
     counts, running = counts or (_empty_counts(), 0)
     out = TlScopeOut.model_validate(scope)
+    out.test_object = test_object
     out.status_counts = counts
     out.running_count = running
     out.feature_count = sum(counts.values())
@@ -109,7 +95,11 @@ async def list_scopes(db: AsyncSession) -> list[TlScopeOut]:
     counts = await _counts(db)
     rates = await nrt.scope_pass_rates(db)
     blocked = await _blocked_scope_ids(db)
-    outs = [to_out(s, counts.get(s.id), s.id not in blocked) for s in scopes]
+    names = await test_objects.names_by_id(db)
+    outs = [
+        to_out(s, counts.get(s.id), s.id not in blocked, names.get(s.test_object_id))
+        for s in scopes
+    ]
     for out in outs:
         out.nrt_pass_rate = rates.get(out.id)
     return outs
@@ -117,7 +107,13 @@ async def list_scopes(db: AsyncSession) -> list[TlScopeOut]:
 
 async def get_scope_out(db: AsyncSession, scope: TlScope) -> TlScopeOut:
     blocked = await _blocked_scope_ids(db, [scope.id])
-    return to_out(scope, (await _counts(db, [scope.id])).get(scope.id), scope.id not in blocked)
+    names = await test_objects.names_by_id(db)
+    return to_out(
+        scope,
+        (await _counts(db, [scope.id])).get(scope.id),
+        scope.id not in blocked,
+        names.get(scope.test_object_id),
+    )
 
 
 async def _code_taken(db: AsyncSession, code: str, exclude_id: uuid.UUID | None = None) -> bool:
@@ -132,19 +128,10 @@ async def create_scope(db: AsyncSession, data: TlScopeCreate) -> TlScope:
     await jira_tasks.verify_keys({"epic": data.jira_qa_epic_key}, epics={"epic"})
     if await _code_taken(db, data.code) or await code_held_by_aliases(db, data.code):
         raise ScopeCodeConflictError(data.code)
-    if (
-        data.requirement_prefix is not None
-        and (
-            await db.execute(
-                select(TlScope.id).where(
-                    func.lower(TlScope.requirement_prefix) == data.requirement_prefix.lower()
-                )
-            )
-        ).first()
-    ):
-        raise ScopePrefixConflictError(data.requirement_prefix)
-    await _check_link(db, None, data.model_dump(exclude_unset=True), prefix=data.requirement_prefix)
-    scope = TlScope(**data.model_dump())
+    fields = data.model_dump(exclude={"test_object"})
+    if data.test_object:
+        fields["test_object_id"] = (await test_objects.ensure(db, data.test_object)).id
+    scope = TlScope(**fields)
     db.add(scope)
     try:
         await db.commit()
@@ -171,16 +158,13 @@ async def update_scope(db: AsyncSession, scope_id: uuid.UUID, data: TlScopeUpdat
     if scope is None:
         raise ScopeNotFoundError(str(scope_id))
     changes = data.model_dump(exclude_unset=True)
-    await _check_prefix_change(db, scope, changes)
-    if "requirement_scope_id" in changes or "requirement_prefix" in changes:
+    if "test_object" in changes:
+        name = changes.pop("test_object")
         try:
-            await _check_link(
-                db,
-                scope,
-                changes,
-                prefix=changes.get("requirement_prefix", scope.requirement_prefix),
+            changes["test_object_id"] = (
+                (await test_objects.ensure(db, name)).id if name else None
             )
-        except ScopeLinkError:
+        except test_objects.TestObjectUnknownError:
             await db.rollback()
             raise
     new_code = changes.get("code")
@@ -204,67 +188,6 @@ async def update_scope(db: AsyncSession, scope_id: uuid.UUID, data: TlScopeUpdat
     await _rename_code(db, scope, changes)
     await db.refresh(scope)
     return scope
-
-
-async def _check_link(
-    db: AsyncSession, scope: TlScope | None, changes: dict, *, prefix: str | None
-) -> None:
-    """Validates the link of a scope to an initiative (and the prefix it would have next to it).
-
-    A scope is an initiative (it has a prefix) or a contributor (it points to one), never both;
-    the target must be an initiative that does not point elsewhere; an initiative in use cannot lose
-    its prefix. `prefix` is the prefix the scope will have after the change.
-    """
-    target_id = changes.get("requirement_scope_id", scope.requirement_scope_id if scope else None)
-    if target_id is not None:
-        if scope is not None and target_id == scope.id:
-            raise ScopeLinkError("Un ambito non può puntare a se stesso")
-        target = await db.get(TlScope, target_id)
-        if target is None or not target.requirement_prefix:
-            raise ScopeLinkError("L'ambito scelto non è un'iniziativa: manca il prefisso requisiti")
-        if target.requirement_scope_id is not None:
-            raise ScopeLinkError("L'ambito scelto punta già a un'altra iniziativa")
-        if prefix:
-            raise ScopeLinkError(
-                "Un ambito con un prefisso requisiti proprio non può puntare a un'altra iniziativa"
-            )
-    if scope is not None:
-        pointed_at = (
-            await db.execute(
-                select(TlScope.id).where(TlScope.requirement_scope_id == scope.id).limit(1)
-            )
-        ).first() is not None
-        if pointed_at and not prefix:
-            raise ScopeLinkError(
-                "Altri ambiti puntano a questa iniziativa: tolgi prima i collegamenti"
-            )
-        if pointed_at and target_id is not None:
-            raise ScopeLinkError(
-                "Altri ambiti puntano a questo ambito: non può puntare a sua volta"
-            )
-
-
-async def _check_prefix_change(db: AsyncSession, scope: TlScope, changes: dict) -> None:
-    """Validates a change of the requirement prefix (called under the scope row lock)."""
-    if "requirement_prefix" not in changes:
-        return
-    new = changes["requirement_prefix"]
-    old = scope.requirement_prefix
-    if (new or "").lower() == (old or "").lower():
-        changes.pop("requirement_prefix")
-        return
-    existing = select(TlRequirement.id).where(TlRequirement.scope_id == scope.id).limit(1)
-    has_requirements = (await db.execute(existing)).first() is not None
-    if has_requirements:
-        await db.rollback()
-        raise ScopePrefixFrozenError(old or "")
-    if new is not None:
-        same_prefix = select(TlScope.id).where(
-            func.lower(TlScope.requirement_prefix) == new.lower(), TlScope.id != scope.id
-        )
-        if (await db.execute(same_prefix.limit(1))).first() is not None:
-            await db.rollback()
-            raise ScopePrefixConflictError(new)
 
 
 async def _rename_code(db: AsyncSession, scope: TlScope, changes: dict) -> None:

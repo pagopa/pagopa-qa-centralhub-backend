@@ -139,28 +139,32 @@ def _updated_at() -> Mapped[datetime]:
     )
 
 
+class TlTestObject(Base):
+    """A component under test. Requirements, documents and syncs belong to it; several scopes
+    (e.g. integration and e2e of the same product) can be linked to the same one."""
+
+    __tablename__ = "tl_test_objects"
+    __table_args__ = (
+        Index("uq_tl_test_objects_name_lower", text("lower(name)"), unique=True),
+        CheckConstraint(
+            "reference_env IS NULL OR reference_env IN ('DEV', 'UAT', 'PROD', 'ALL')",
+            name="ck_tl_test_objects_reference_env",
+        ),
+        {"schema": SCHEMA},
+    )
+
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    name: Mapped[str] = mapped_column(String(200), nullable=False)
+    # environment shown by the traceability: None = highest of PROD, UAT, DEV with results
+    reference_env: Mapped[str | None] = mapped_column(String(8))
+    created_at: Mapped[datetime] = _created_at()
+    updated_at: Mapped[datetime] = _updated_at()
+
+
 class TlScope(Base):
     __tablename__ = "tl_scopes"
     __table_args__ = (
         Index("uq_tl_scopes_code_lower", text("lower(code)"), unique=True),
-        Index(
-            "uq_tl_scopes_requirement_prefix_lower",
-            text("lower(requirement_prefix)"),
-            unique=True,
-            postgresql_where=text("requirement_prefix IS NOT NULL"),
-        ),
-        CheckConstraint(
-            "reference_env IS NULL OR reference_env IN ('DEV', 'UAT', 'PROD')",
-            name="ck_tl_scopes_reference_env",
-        ),
-        CheckConstraint(
-            "requirement_scope_id IS NULL OR requirement_scope_id <> id",
-            name="ck_tl_scopes_requirement_scope_not_self",
-        ),
-        CheckConstraint(
-            "requirement_scope_id IS NULL OR requirement_prefix IS NULL",
-            name="ck_tl_scopes_pointer_without_prefix",
-        ),
         {"schema": SCHEMA},
     )
 
@@ -172,14 +176,9 @@ class TlScope(Base):
     owner_team: Mapped[str | None] = mapped_column(String(255))
     jira_qa_epic_key: Mapped[str | None] = mapped_column(String(32))
     jira_component: Mapped[str | None] = mapped_column(String(100))
-    # requirement ids of the initiative start with it (`PFM-1` -> `PFM-1_BRD_03`)
-    requirement_prefix: Mapped[str | None] = mapped_column(String(32))
-    # environment used for the traceability results; None = highest of PROD, UAT, DEV with results
-    reference_env: Mapped[str | None] = mapped_column(String(8))
-    # this scope contributes its scenarios to the traceability of that initiative (a scope with a
-    # prefix); the two cannot be both: a scope is either an initiative or a contributor
-    requirement_scope_id: Mapped[uuid.UUID | None] = mapped_column(
-        ForeignKey(f"{SCHEMA}.tl_scopes.id", ondelete="SET NULL")
+    # the component under test the scope's scenarios count for (traceability)
+    test_object_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey(f"{SCHEMA}.tl_test_objects.id", ondelete="SET NULL")
     )
     next_feature_number: Mapped[int] = mapped_column(
         Integer, nullable=False, default=1, server_default="1"
@@ -189,15 +188,20 @@ class TlScope(Base):
 
 
 class TlRequirementDocument(Base):
-    """A Confluence BRD or SRS page the requirements of a scope are imported from."""
+    """A Confluence BRD or SRS page the requirements of a test object are imported from."""
 
     __tablename__ = "tl_requirement_documents"
-    __table_args__ = (Index("ix_tl_requirement_documents_scope", "scope_id"), {"schema": SCHEMA})
+    __table_args__ = (
+        Index("ix_tl_requirement_documents_test_object", "test_object_id"),
+        {"schema": SCHEMA},
+    )
 
     id: Mapped[uuid.UUID] = _uuid_pk()
-    scope_id: Mapped[uuid.UUID] = mapped_column(
-        ForeignKey(f"{SCHEMA}.tl_scopes.id", ondelete="CASCADE"), nullable=False
+    test_object_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey(f"{SCHEMA}.tl_test_objects.id", ondelete="CASCADE"), nullable=False
     )
+    # the initiative the requirement ids of the document belong to (`PFM-1`), inferred at sync
+    initiative: Mapped[str | None] = mapped_column(String(32))
     kind: Mapped[TlDocumentKind] = mapped_column(tl_document_kind_enum, nullable=False)
     url: Mapped[str] = mapped_column(String(1024), nullable=False)
     confluence_page_id: Mapped[str | None] = mapped_column(String(32))
@@ -214,13 +218,13 @@ class TlRequirement(Base):
     __tablename__ = "tl_requirements"
     __table_args__ = (
         Index("uq_tl_requirements_code_lower", text("lower(code)"), unique=True),
-        Index("ix_tl_requirements_scope", "scope_id"),
+        Index("ix_tl_requirements_test_object", "test_object_id"),
         {"schema": SCHEMA},
     )
 
     id: Mapped[uuid.UUID] = _uuid_pk()
-    scope_id: Mapped[uuid.UUID] = mapped_column(
-        ForeignKey(f"{SCHEMA}.tl_scopes.id", ondelete="CASCADE"), nullable=False
+    test_object_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey(f"{SCHEMA}.tl_test_objects.id", ondelete="CASCADE"), nullable=False
     )
     document_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey(f"{SCHEMA}.tl_requirement_documents.id", ondelete="SET NULL")
@@ -279,11 +283,14 @@ class TlRequirementSync(Base):
     """One synchronisation of a document and what it changed."""
 
     __tablename__ = "tl_requirement_syncs"
-    __table_args__ = (Index("ix_tl_requirement_syncs_scope", "scope_id"), {"schema": SCHEMA})
+    __table_args__ = (
+        Index("ix_tl_requirement_syncs_test_object", "test_object_id"),
+        {"schema": SCHEMA},
+    )
 
     id: Mapped[uuid.UUID] = _uuid_pk()
-    scope_id: Mapped[uuid.UUID] = mapped_column(
-        ForeignKey(f"{SCHEMA}.tl_scopes.id", ondelete="CASCADE"), nullable=False
+    test_object_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey(f"{SCHEMA}.tl_test_objects.id", ondelete="CASCADE"), nullable=False
     )
     document_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey(f"{SCHEMA}.tl_requirement_documents.id", ondelete="SET NULL")

@@ -1,4 +1,6 @@
-"""Requirements of an initiative (a scope): manual CRUD, SRS to BRD links, waiver, review flags.
+"""Requirements of a test object: manual CRUD, SRS to BRD links, waiver, review flags.
+
+The initiative of a requirement is the prefix of its code (`PFM-1` of `PFM-1_BRD_03`).
 
 Imported requirements come from `requirement_sync`; here live the rules shared by both origins.
 """
@@ -20,6 +22,7 @@ from app.models.test_lifecycle import (
     TlRequirementLink,
     TlRequirementOrigin,
     TlScope,
+    TlTestObject,
 )
 from app.schemas.test_lifecycle import (
     TlRequirementCreate,
@@ -52,25 +55,29 @@ class RequirementLockedError(Exception):
         self.message = message
 
 
-class ScopeWithoutPrefixError(RequirementLockedError):
-    pass
+_PLACEHOLDER_RE = re.compile(r"^([A-Za-z0-9]+-\d+)_X_", re.IGNORECASE)
 
 
-def is_standard_code(code: str, prefix: str | None) -> bool:
-    match = CODE_RE.match(code)
-    return bool(match) and prefix is not None and match.group(1).lower() == prefix.lower()
+def initiative_of(code: str) -> str | None:
+    """The initiative a requirement code belongs to (`PFM-1_BRD_03` or the placeholder
+    `PFM-1_X_REQ-17` of a free-text id -> `PFM-1`)."""
+    match = CODE_RE.match(code) or _PLACEHOLDER_RE.match(code)
+    return match.group(1) if match else None
 
 
-def check_code(code: str, kind: str, prefix: str) -> str:
-    """Validates `code` for a requirement of `kind` in a scope with `prefix`."""
+def is_standard_code(code: str) -> bool:
+    return CODE_RE.match(code) is not None
+
+
+def check_code(code: str, kind: str) -> str:
+    """Validates `code` for a requirement of `kind`: <INITIATIVE>_<KIND>_<NN>."""
     code = code.strip()
     match = CODE_RE.match(code)
     if match is None:
         raise RequirementCodeError(
-            f"Codice non valido: atteso {prefix}_{kind.upper()}_<NN> (almeno due cifre)"
+            f"Codice non valido: atteso <INIZIATIVA>_{kind.upper()}_<NN>, ad esempio "
+            f"PFM-1_{kind.upper()}_01 (almeno due cifre)"
         )
-    if match.group(1).lower() != prefix.lower():
-        raise RequirementCodeError(f"Il codice deve iniziare con {prefix}_")
     if match.group(2).lower() != kind:
         raise RequirementCodeError(f"Il codice deve contenere _{kind.upper()}_")
     return code
@@ -83,11 +90,11 @@ async def _code_taken(db: AsyncSession, code: str, exclude_id: uuid.UUID | None 
     return (await db.execute(stmt.limit(1))).first() is not None
 
 
-async def _scope(db: AsyncSession, scope_id: uuid.UUID) -> TlScope:
-    scope = await db.get(TlScope, scope_id)
-    if scope is None:
-        raise RequirementNotFoundError(str(scope_id))
-    return scope
+async def _test_object(db: AsyncSession, test_object_id: uuid.UUID) -> TlTestObject:
+    row = await db.get(TlTestObject, test_object_id)
+    if row is None:
+        raise RequirementNotFoundError(str(test_object_id))
+    return row
 
 
 async def _get(db: AsyncSession, requirement_id: uuid.UUID) -> TlRequirement:
@@ -105,14 +112,14 @@ async def _get(db: AsyncSession, requirement_id: uuid.UUID) -> TlRequirement:
 
 
 async def _link_maps(
-    db: AsyncSession, scope_id: uuid.UUID
+    db: AsyncSession, test_object_id: uuid.UUID
 ) -> tuple[dict[uuid.UUID, list[uuid.UUID]], dict[uuid.UUID, list[uuid.UUID]]]:
-    """(srs -> brd ids, brd -> srs ids) of the scope."""
+    """(srs -> brd ids, brd -> srs ids) of the test object."""
     rows = (
         await db.execute(
             select(TlRequirementLink.srs_id, TlRequirementLink.brd_id)
             .join(TlRequirement, TlRequirement.id == TlRequirementLink.srs_id)
-            .where(TlRequirement.scope_id == scope_id)
+            .where(TlRequirement.test_object_id == test_object_id)
             .order_by(TlRequirementLink.id)
         )
     ).all()
@@ -126,13 +133,13 @@ async def _link_maps(
 
 def to_out(
     row: TlRequirement,
-    prefix: str | None,
     by_srs: dict[uuid.UUID, list[uuid.UUID]],
     by_brd: dict[uuid.UUID, list[uuid.UUID]],
 ) -> TlRequirementOut:
     out = TlRequirementOut.model_validate(row)
+    out.initiative = initiative_of(row.code)
     out.nonstandard_code = row.origin == TlRequirementOrigin.DOCUMENT and not is_standard_code(
-        row.code, prefix
+        row.code
     )
     out.brd_ids = by_srs.get(row.id, [])
     out.srs_ids = by_brd.get(row.id, [])
@@ -145,39 +152,45 @@ async def get_out(db: AsyncSession, requirement_id: uuid.UUID) -> TlRequirementO
     ).scalar_one_or_none()
     if row is None:
         raise RequirementNotFoundError(str(requirement_id))
-    scope = await _scope(db, row.scope_id)
-    by_srs, by_brd = await _link_maps(db, row.scope_id)
-    return to_out(row, scope.requirement_prefix, by_srs, by_brd)
+    by_srs, by_brd = await _link_maps(db, row.test_object_id)
+    return to_out(row, by_srs, by_brd)
 
 
-async def list_requirements(db: AsyncSession, scope_id: uuid.UUID) -> list[TlRequirementOut]:
-    """Requirements of the scope's initiative: its own, or those of the scope it points to."""
-    scope = await _scope(db, scope_id)
-    if scope.requirement_scope_id is not None:
-        scope = await _scope(db, scope.requirement_scope_id)
-        scope_id = scope.id
+async def list_requirements(db: AsyncSession, test_object_id: uuid.UUID) -> list[TlRequirementOut]:
+    """Requirements of the test object, by kind and code."""
+    await _test_object(db, test_object_id)
     rows = (
         await db.execute(
             select(TlRequirement)
-            .where(TlRequirement.scope_id == scope_id)
+            .where(TlRequirement.test_object_id == test_object_id)
             .order_by(TlRequirement.kind, func.lower(TlRequirement.code))
         )
     ).scalars()
-    by_srs, by_brd = await _link_maps(db, scope_id)
-    return [to_out(r, scope.requirement_prefix, by_srs, by_brd) for r in rows]
+    by_srs, by_brd = await _link_maps(db, test_object_id)
+    return [to_out(r, by_srs, by_brd) for r in rows]
+
+
+async def list_requirements_for_scope(
+    db: AsyncSession, scope_id: uuid.UUID
+) -> list[TlRequirementOut]:
+    """Requirements the scenarios of a scope can be tagged with: those of its test object."""
+    scope = await db.get(TlScope, scope_id)
+    if scope is None:
+        raise RequirementNotFoundError(str(scope_id))
+    if scope.test_object_id is None:
+        return []
+    return await list_requirements(db, scope.test_object_id)
 
 
 async def create_requirement(
-    db: AsyncSession, scope_id: uuid.UUID, data: TlRequirementCreate
+    db: AsyncSession, test_object_id: uuid.UUID, data: TlRequirementCreate
 ) -> uuid.UUID:
-    scope = await _scope(db, scope_id)
-    if not scope.requirement_prefix:
-        raise ScopeWithoutPrefixError("Imposta prima il prefisso requisiti dell'ambito")
-    code = check_code(data.code, data.kind, scope.requirement_prefix)
+    await _test_object(db, test_object_id)
+    code = check_code(data.code, data.kind)
     if await _code_taken(db, code):
         raise RequirementCodeError("Esiste già un requisito con questo codice", conflict=True)
     row = TlRequirement(
-        scope_id=scope_id,
+        test_object_id=test_object_id,
         kind=TlRequirementKind(data.kind),
         code=code,
         title=data.title,
@@ -204,7 +217,6 @@ async def update_requirement(
 ) -> None:
     row = await _get(db, requirement_id)
     changes = data.model_dump(exclude_unset=True)
-    scope = await _scope(db, row.scope_id)
     from_document = row.origin == TlRequirementOrigin.DOCUMENT
     if from_document and any(f in changes for f in _DOCUMENT_FIELDS):
         await db.rollback()
@@ -212,13 +224,14 @@ async def update_requirement(
             "Il requisito viene dal documento: modificalo nel documento e sincronizza"
         )
     if "code" in changes and changes["code"] is not None:
-        if from_document and is_standard_code(row.code, scope.requirement_prefix):
+        if from_document and is_standard_code(row.code):
             await db.rollback()
             raise RequirementLockedError("Il codice viene dal documento")
-        if not scope.requirement_prefix:
+        try:
+            code = check_code(changes["code"], row.kind.value)
+        except RequirementCodeError:
             await db.rollback()
-            raise ScopeWithoutPrefixError("Imposta prima il prefisso requisiti dell'ambito")
-        code = check_code(changes["code"], row.kind.value, scope.requirement_prefix)
+            raise
         if code.lower() != row.code.lower() and await _code_taken(db, code, row.id):
             await db.rollback()
             raise RequirementCodeError("Esiste già un requisito con questo codice", conflict=True)
@@ -260,10 +273,10 @@ async def set_links(db: AsyncSession, srs_id: uuid.UUID, brd_ids: list[uuid.UUID
         else []
     )
     if len(brds) != len(wanted) or any(
-        b.kind != TlRequirementKind.BRD or b.scope_id != srs.scope_id for b in brds
+        b.kind != TlRequirementKind.BRD or b.test_object_id != srs.test_object_id for b in brds
     ):
         await db.rollback()
-        raise RequirementLockedError("Si può collegare solo a BRD dello stesso ambito")
+        raise RequirementLockedError("Si può collegare solo a BRD dello stesso test object")
     existing = {
         link.brd_id: link
         for link in (

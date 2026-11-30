@@ -20,13 +20,19 @@ from tests.test_tl_features import (  # noqa: F401
     scope,
 )
 from tests.tl_fakes import FakeConfluenceClient, install_fake_confluence
+from tests.tl_test_object_fixtures import drop_test_object, link_test_object
 
 FIXTURES = Path(__file__).parent / "fixtures" / "requirements"
 
 
 class Initiative:
-    def __init__(self, scope_, prefix: str, fake: FakeConfluenceClient) -> None:
+    """A test object (with one linked scope) and an initiative prefix whose documents are tested."""
+
+    def __init__(
+        self, scope_, test_object: dict, prefix: str, fake: FakeConfluenceClient
+    ) -> None:
         self.scope = scope_
+        self.test_object = test_object
         self.prefix = prefix
         self.fake = fake
 
@@ -44,15 +50,15 @@ class Initiative:
 @pytest.fixture
 async def initiative(client, scope, monkeypatch):
     prefix = "S" + uuid.uuid4().hex[:6].upper() + "-1"
-    resp = await client.patch(f"{BASE}/scopes/{scope['id']}", json={"requirement_prefix": prefix})
-    assert resp.status_code == 200, resp.text
+    test_object = await link_test_object(client, scope)
     fake = install_fake_confluence(monkeypatch, FakeConfluenceClient())
-    return Initiative(scope, prefix, fake)
+    yield Initiative(scope, test_object, prefix, fake)
+    await drop_test_object(test_object)
 
 
 async def _add_document(client, init: Initiative, kind: str, url: str):
     return await client.post(
-        f"{BASE}/scopes/{init.scope['id']}/documents",
+        f"{BASE}/test-objects/{init.test_object['id']}/documents",
         json={"kind": kind, "url": url, "actor_email": "a@example.test"},
     )
 
@@ -70,16 +76,16 @@ async def _brd(client, init: Initiative, page_id="9001", **kw):
 
 
 async def _requirements(client, init: Initiative):
-    return (await client.get(f"{BASE}/scopes/{init.scope['id']}/requirements")).json()
+    return (await client.get(f"{BASE}/test-objects/{init.test_object['id']}/requirements")).json()
 
 
-async def _count(scope_id: str) -> int:
+async def _count(test_object_id: str) -> int:
     async with TestSession() as s:
         return (
             await s.execute(
                 select(func.count())
                 .select_from(TlRequirement)
-                .where(TlRequirement.scope_id == uuid.UUID(scope_id))
+                .where(TlRequirement.test_object_id == uuid.UUID(test_object_id))
             )
         ).scalar_one()
 
@@ -107,7 +113,7 @@ async def test_second_identical_sync_records_an_empty_acknowledged_diff(client, 
     resp = await _sync(client, doc["id"])
     assert resp.json()["diff"] == {"added": [], "changed": [], "removed": []}
     assert resp.json()["acknowledged_at"] is not None
-    assert await _count(initiative.scope["id"]) == 14
+    assert await _count(initiative.test_object["id"]) == 14
 
 
 async def test_changed_requirement_is_marked_with_before_and_after(client, initiative):
@@ -183,7 +189,7 @@ async def test_removed_requirement_is_kept_as_missing_and_comes_back(client, ini
 
 async def test_manual_requirements_are_not_touched_by_a_sync(client, initiative):
     manual = await client.post(
-        f"{BASE}/scopes/{initiative.scope['id']}/requirements",
+        f"{BASE}/test-objects/{initiative.test_object['id']}/requirements",
         json={
             "kind": "brd",
             "code": f"{initiative.prefix}_BRD_50",
@@ -199,13 +205,78 @@ async def test_manual_requirements_are_not_touched_by_a_sync(client, initiative)
     assert rows[f"{initiative.prefix}_BRD_50"]["doc_state"] is None
 
 
-async def test_ids_with_another_prefix_are_rejected_and_nothing_is_written(client, initiative):
+async def test_sync_sets_the_document_initiative(client, initiative):
+    doc, _ = await _brd(client, initiative)
+    assert doc["initiative"] is None  # not known before the first sync
+    assert (await _sync(client, doc["id"])).status_code == 200
+    docs = (
+        await client.get(f"{BASE}/test-objects/{initiative.test_object['id']}/documents")
+    ).json()
+    assert [d["initiative"] for d in docs] == [initiative.prefix]
+
+
+async def test_the_initiative_is_the_prefix_the_document_uses_not_the_scope_s(client, initiative):
     doc, _ = await _brd(client, initiative, mutate=lambda s: s.replace(initiative.prefix, "ZZZ-9"))
     resp = await _sync(client, doc["id"])
+    assert resp.status_code == 200, resp.text
+    rows = await _requirements(client, initiative)
+    assert len(rows) == 14
+    assert {r["initiative"] for r in rows} == {"ZZZ-9"}
+
+
+async def test_a_code_of_another_initiative_is_skipped_with_a_warning(client, initiative):
+    other = f"{initiative.prefix}_BRD_03"
+    doc, _ = await _brd(client, initiative, mutate=lambda s: s.replace(other, "ZZZ-9_BRD_03"))
+    resp = await _sync(client, doc["id"])
+    assert resp.status_code == 200, resp.text
+    assert len(await _requirements(client, initiative)) == 13
+    assert any("ZZZ-9_BRD_03" in w for w in resp.json()["warnings"])
+
+
+async def test_the_initiative_comes_from_the_title_when_no_code_is_standard(client, initiative):
+    initiative.fake.add_page(
+        "9300",
+        f"SRS [{initiative.prefix} Something]",
+        "<table><tbody><tr><th>ID</th><th>Requirement</th><th>Type</th><th>Importance</th></tr>"
+        "<tr><td>REQ-1</td><td>Free text</td><td>F</td><td>MUST</td></tr></tbody></table>",
+    )
+    url = "https://pagopa.atlassian.net/wiki/spaces/PPR/pages/9300/Doc"
+    doc = (await _add_document(client, initiative, "srs", url)).json()
+    resp = await _sync(client, doc["id"])
+    assert resp.status_code == 200, resp.text
+    rows = await _requirements(client, initiative)
+    assert rows[0]["code"].startswith(f"{initiative.prefix}_X_")
+
+
+async def test_a_document_without_an_inferable_initiative_asks_for_it(client, initiative):
+    initiative.fake.add_page(
+        "9301",
+        "Untitled",
+        "<table><tbody><tr><th>ID</th><th>Requirement</th><th>Type</th><th>Importance</th></tr>"
+        "<tr><td>REQ-1</td><td>Free text</td><td>F</td><td>MUST</td></tr></tbody></table>",
+    )
+    url = "https://pagopa.atlassian.net/wiki/spaces/PPR/pages/9301/Doc"
+    doc = (await _add_document(client, initiative, "srs", url)).json()
+    refused = await _sync(client, doc["id"])
+    assert refused.status_code == 422
+    assert refused.json()["detail"]["code"] == "initiative_required"
+    assert await _count(initiative.test_object["id"]) == 0
+    given = await client.post(
+        f"{BASE}/documents/{doc['id']}/sync",
+        json={"actor_email": "a@example.test", "initiative": initiative.prefix},
+    )
+    assert given.status_code == 200, given.text
+    rows = await _requirements(client, initiative)
+    assert rows[0]["code"] == f"{initiative.prefix}_X_REQ-1"
+
+
+async def test_an_initiative_must_have_the_standard_shape(client, initiative):
+    doc, _ = await _brd(client, initiative)
+    resp = await client.post(
+        f"{BASE}/documents/{doc['id']}/sync",
+        json={"actor_email": "a@example.test", "initiative": "not an initiative"},
+    )
     assert resp.status_code == 422
-    assert initiative.prefix in resp.json()["detail"]["message"]
-    assert "ZZZ-9" in resp.json()["detail"]["message"]
-    assert await _count(initiative.scope["id"]) == 0
 
 
 async def test_a_confluence_error_writes_nothing(client, initiative):
@@ -214,7 +285,7 @@ async def test_a_confluence_error_writes_nothing(client, initiative):
     resp = await _sync(client, doc["id"])
     assert resp.status_code == 502
     assert resp.json()["detail"]["code"] == "confluence_error"
-    assert await _count(initiative.scope["id"]) == 0
+    assert await _count(initiative.test_object["id"]) == 0
 
 
 async def test_a_page_without_a_table_fails_cleanly(client, initiative):
@@ -223,7 +294,7 @@ async def test_a_page_without_a_table_fails_cleanly(client, initiative):
     doc = (await _add_document(client, initiative, "brd", url)).json()
     resp = await _sync(client, doc["id"])
     assert resp.status_code == 422
-    assert await _count(initiative.scope["id"]) == 0
+    assert await _count(initiative.test_object["id"]) == 0
 
 
 async def test_the_same_code_in_two_srs_documents_is_a_conflict(client, initiative):
@@ -252,31 +323,38 @@ async def test_nonstandard_srs_ids_are_imported_and_flagged(client, initiative):
     assert resp.json()["warnings"]  # unknown importance of SRS_03
 
 
-async def test_a_scope_has_one_brd_and_a_new_url_replaces_its_source(client, initiative):
-    first_url = initiative.add_page("9001", "brd_pfm1.xhtml")
-    second_url = initiative.add_page("9003", "brd_pfm1.xhtml")
-    a = (await _add_document(client, initiative, "brd", first_url)).json()
-    b = (await _add_document(client, initiative, "brd", second_url)).json()
-    assert a["id"] == b["id"]
-    assert b["confluence_page_id"] == "9003"
-    docs = (await client.get(f"{BASE}/scopes/{initiative.scope['id']}/documents")).json()
-    assert len(docs) == 1
+async def test_a_second_brd_of_the_same_initiative_is_rejected(client, initiative):
+    first, _ = await _brd(client, initiative, "9001")
+    assert (await _sync(client, first["id"])).status_code == 200
+    second, _ = await _brd(client, initiative, "9003")
+    resp = await _sync(client, second["id"])
+    assert resp.status_code == 409
+    assert initiative.prefix in resp.json()["detail"]["message"]
+    assert await _count(initiative.test_object["id"]) == 14
 
 
-async def test_invalid_url_and_scope_without_prefix(client, initiative, scope):
+async def test_a_brd_of_another_initiative_coexists(client, initiative):
+    first, _ = await _brd(client, initiative, "9001")
+    assert (await _sync(client, first["id"])).status_code == 200
+    other = "B" + uuid.uuid4().hex[:6].upper() + "-2"
+    url = initiative.add_page(
+        "9004", "brd_pfm1.xhtml", mutate=lambda s: s.replace(initiative.prefix, other)
+    )
+    second = (await _add_document(client, initiative, "brd", url)).json()
+    assert (await _sync(client, second["id"])).status_code == 200
+    rows = await _requirements(client, initiative)
+    assert len(rows) == 28
+    assert {r["initiative"] for r in rows} == {initiative.prefix, other}
+
+
+async def test_invalid_url_and_unknown_test_object(client, initiative):
     bad = await _add_document(client, initiative, "brd", "https://example.test/nothing")
     assert bad.status_code == 422
-    other = (
-        await client.post(
-            f"{BASE}/scopes", json={"code": "N" + uuid.uuid4().hex[:7], "name": "No prefix"}
-        )
-    ).json()
     resp = await client.post(
-        f"{BASE}/scopes/{other['id']}/documents",
+        f"{BASE}/test-objects/{uuid.uuid4()}/documents",
         json={"kind": "brd", "url": "https://x.test/wiki/spaces/A/pages/1/B", "actor_email": "a"},
     )
-    assert resp.status_code == 409
-    await client.delete(f"{BASE}/scopes/{other['id']}")
+    assert resp.status_code == 404
 
 
 async def test_deleting_a_document_keeps_its_requirements_as_manual(client, initiative):
@@ -293,7 +371,7 @@ async def test_sync_history_and_acknowledge(client, initiative):
     doc, _ = await _brd(client, initiative)
     first = (await _sync(client, doc["id"])).json()
     assert first["acknowledged_at"] is None  # it added requirements: someone should look
-    syncs = (await client.get(f"{BASE}/scopes/{initiative.scope['id']}/syncs")).json()
+    syncs = (await client.get(f"{BASE}/test-objects/{initiative.test_object['id']}/syncs")).json()
     assert [s["id"] for s in syncs] == [first["id"]]
     ack = await client.post(f"{BASE}/syncs/{first['id']}/acknowledge")
     assert ack.status_code == 200
@@ -307,7 +385,7 @@ async def test_link_suggestions_come_from_the_srs_text_and_link_nothing(client, 
     srs = (await _add_document(client, initiative, "srs", srs_url)).json()
     await _sync(client, brd["id"])
     await _sync(client, srs["id"])
-    resp = await client.get(f"{BASE}/scopes/{initiative.scope['id']}/link-suggestions")
+    resp = await client.get(f"{BASE}/test-objects/{initiative.test_object['id']}/link-suggestions")
     assert resp.status_code == 200
     pairs = {(s["srs_code"], s["brd_code"]) for s in resp.json()}
     assert (f"{initiative.prefix}_SRS_01", f"{initiative.prefix}_BRD_03") in pairs
@@ -315,46 +393,20 @@ async def test_link_suggestions_come_from_the_srs_text_and_link_nothing(client, 
     assert all(r["brd_ids"] == [] for r in rows)
 
 
-async def _other_initiative(client, fake, monkeypatch_prefix: str):
-    scope_ = (
-        await client.post(
-            f"{BASE}/scopes",
-            json={"code": "O" + uuid.uuid4().hex[:7], "name": "Second", "repo_folder": "f/second"},
-        )
-    ).json()
-    resp = await client.patch(
-        f"{BASE}/scopes/{scope_['id']}", json={"requirement_prefix": monkeypatch_prefix}
-    )
-    assert resp.status_code == 200, resp.text
-    return Initiative(scope_, monkeypatch_prefix, fake)
-
-
-async def _drop_scope(scope_id: str) -> None:
-    from sqlalchemy import delete
-
-    from app.models.test_lifecycle import TlScope
-
-    async with TestSession() as s:
-        await s.execute(delete(TlScope).where(TlScope.id == uuid.UUID(scope_id)))
-        await s.commit()
-
-
 async def test_the_same_free_text_srs_id_in_two_initiatives_is_not_a_clash(client, initiative):
     url_a = initiative.add_page("9201", "srs_filled.xhtml")
     doc_a = (await _add_document(client, initiative, "srs", url_a)).json()
     assert (await _sync(client, doc_a["id"])).status_code == 200
-    second = await _other_initiative(
-        client, initiative.fake, "B" + uuid.uuid4().hex[:6].upper() + "-2"
+    other = "B" + uuid.uuid4().hex[:6].upper() + "-2"
+    url_b = initiative.add_page(
+        "9202", "srs_filled.xhtml", mutate=lambda s: s.replace(initiative.prefix, other)
     )
-    try:
-        url_b = second.add_page("9202", "srs_filled.xhtml")
-        doc_b = (await _add_document(client, second, "srs", url_b)).json()
-        resp = await _sync(client, doc_b["id"])
-        assert resp.status_code == 200, resp.text
-        rows_b = await _requirements(client, second)
-        assert any(r["doc_ref"] == "REQ-17" and r["nonstandard_code"] for r in rows_b)
-    finally:
-        await _drop_scope(second.scope["id"])
+    doc_b = (await _add_document(client, initiative, "srs", url_b)).json()
+    resp = await _sync(client, doc_b["id"])
+    assert resp.status_code == 200, resp.text
+    odd = [r for r in await _requirements(client, initiative) if r["doc_ref"] == "REQ-17"]
+    assert len(odd) == 2
+    assert {r["initiative"] for r in odd} == {initiative.prefix, other}
 
 
 async def test_a_very_long_free_text_id_does_not_break_the_import(client, initiative):
@@ -385,10 +437,10 @@ async def test_a_document_that_adopts_the_code_the_user_assigned_can_be_synced_a
     initiative.fake.pages["9204"]["storage"] = initiative.fake.pages["9204"]["storage"].replace(
         "REQ-17", assigned
     )
-    before = await _count(initiative.scope["id"])
+    before = await _count(initiative.test_object["id"])
     resp = await _sync(client, doc["id"])
     assert resp.status_code == 200, resp.text
-    assert await _count(initiative.scope["id"]) == before
+    assert await _count(initiative.test_object["id"]) == before
     row = next(r for r in await _requirements(client, initiative) if r["id"] == odd["id"])
     assert row["doc_ref"] == assigned and row["code"] == assigned
     assert row["nonstandard_code"] is False
@@ -406,4 +458,81 @@ async def test_a_document_deleted_while_confluence_is_read_is_a_clean_404(client
     initiative.fake.get_page = vanishing
     resp = await _sync(client, doc["id"])
     assert resp.status_code == 404
-    assert await _count(initiative.scope["id"]) == 0
+    assert await _count(initiative.test_object["id"]) == 0
+
+
+async def test_tagged_scenarios_of_every_scope_of_the_test_object_trigger_a_review(
+    client, initiative, actor
+):
+    doc, _ = await _brd(client, initiative)
+    await _sync(client, doc["id"])
+    second = (
+        await client.post(
+            f"{BASE}/scopes",
+            json={
+                "code": "S" + uuid.uuid4().hex[:7],
+                "name": "Second",
+                "repo_folder": "f/second",
+                "test_object": initiative.test_object["name"],
+            },
+        )
+    ).json()
+    try:
+        feat = await _new_feature(client, second, actor)
+        scenario = await _new_scenario(client, feat, actor)
+        async with TestSession() as s:
+            await s.execute(
+                update(TlScenarioContent)
+                .where(TlScenarioContent.scenario_id == uuid.UUID(scenario["id"]))
+                .values(extra_tags=["runnable", f"{initiative.prefix.lower()}_brd_02"])
+            )
+            await s.commit()
+        initiative.fake.pages["9001"]["storage"] = initiative.fake.pages["9001"][
+            "storage"
+        ].replace("console di monitoraggio dedicata", "console di monitoraggio nuova")
+        await _sync(client, doc["id"])
+        row = next(
+            r for r in await _requirements(client, initiative) if r["code"].endswith("_BRD_02")
+        )
+        assert row["review_needed"] is True
+    finally:
+        await _drop_scope(second["id"])
+
+
+async def _drop_scope(scope_id: str) -> None:
+    from sqlalchemy import delete
+
+    from app.models.test_lifecycle import TlScope
+
+    async with TestSession() as s:
+        await s.execute(delete(TlScope).where(TlScope.id == uuid.UUID(scope_id)))
+        await s.commit()
+
+
+def test_infer_initiative_majority_and_title_fallback() -> None:
+    from app.services.test_lifecycle.requirement_sync import infer_initiative
+
+    codes = ["PFM-1_BRD_01", "PFM-1_BRD_02", "PFM-X_BRD_01", "REQ-3"]
+    assert infer_initiative(codes, None) == "PFM-1"
+    assert infer_initiative(["A-1_BRD_01", "b-2_BRD_01"], None) == "A-1"  # tie: the first
+    assert infer_initiative(["REQ-3"], "BRD [PFM-9 Something]") == "PFM-9"
+    assert infer_initiative(["REQ-3"], "No brackets here") is None
+
+
+async def test_a_page_whose_codes_all_belong_to_another_initiative_is_refused(client, initiative):
+    doc, _ = await _brd(client, initiative)
+    assert (await _sync(client, doc["id"])).status_code == 200
+    initiative.fake.pages["9001"]["storage"] = initiative.fake.pages["9001"]["storage"].replace(
+        initiative.prefix, "ZZZ-7"
+    )
+    resp = await _sync(client, doc["id"])
+    assert resp.status_code == 422
+    assert resp.json()["detail"]["code"] == "initiative_mismatch"
+    assert "ZZZ-7" in resp.json()["detail"]["message"]
+    rows = await _requirements(client, initiative)
+    assert {r["doc_state"] for r in rows} == {"in_sync"}  # nothing was flagged as removed
+    forced = await client.post(
+        f"{BASE}/documents/{doc['id']}/sync",
+        json={"actor_email": "a@example.test", "initiative": "ZZZ-7"},
+    )
+    assert forced.status_code == 200, forced.text  # an explicit initiative fixes it on purpose

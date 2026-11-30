@@ -4,15 +4,17 @@ from __future__ import annotations
 
 import csv
 import io
+import re
 import uuid
 
-from sqlalchemy import select
+from sqlalchemy import exists, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.test_lifecycle import TlRequirementSync, TlScope
+from app.models.test_lifecycle import TlRequirement, TlRequirementSync, TlScope, TlTestObject
 from app.schemas.test_lifecycle import (
     TlContributingScope,
     TlImportanceCount,
+    TlInitiativeSummary,
     TlRadarFinding,
     TlTraceCard,
     TlTraceDetail,
@@ -30,8 +32,8 @@ _RANK = {"none": 0, "hollow": 1, "planned": 2, "covered": 3}
 _IMPORTANCE = ("must", "should", "could", "wont")
 
 
-class ScopeNotFoundError(Exception):
-    pass
+class TestObjectNotFoundError(Exception):
+    __test__ = False
 
 
 def _types(refs: list[trace.ScenarioRef]) -> list[str]:
@@ -40,19 +42,19 @@ def _types(refs: list[trace.ScenarioRef]) -> list[str]:
 
 async def build_detail(
     db: AsyncSession,
-    scope_id: uuid.UUID,
-    env: str | None = None,
+    test_object_id: uuid.UUID,
     *,
     hub_tags: dict[str, uuid.UUID] | None = None,
 ) -> TlTraceDetail:
-    scope = await db.get(TlScope, scope_id)
-    if scope is None:
-        raise ScopeNotFoundError(str(scope_id))
-    prefix = scope.requirement_prefix or ""
-    requirements = await req_svc.list_requirements(db, scope_id)
+    test_object = await db.get(TlTestObject, test_object_id)
+    if test_object is None:
+        raise TestObjectNotFoundError(str(test_object_id))
+    requirements = await req_svc.list_requirements(db, test_object_id)
     by_id = {r.id: r for r in requirements}
-    refs = await trace.collect_tagged_scenarios(db, scope_id)
-    results = await trace.results_by_requirement(db, scope_id, env, refs=refs, hub_tags=hub_tags)
+    refs = await trace.collect_tagged_scenarios(db, test_object_id)
+    results = await trace.results_by_requirement(
+        db, test_object_id, None, refs=refs, hub_tags=hub_tags
+    )
     scenario_result = {
         (code, s.scenario_tag): s for code, res in results.by_code.items() for s in res.scenarios
     }
@@ -111,6 +113,7 @@ async def build_detail(
             TlTraceRequirement(
                 **req.model_dump(),
                 coverage=coverage,
+                env_states={e: by_code[code].state for e, by_code in results.by_env.items()},
                 test_types=_types([r for r, _ in all_refs]),
                 scenarios=scenarios,
                 result=TlTraceResult(
@@ -136,27 +139,29 @@ async def build_detail(
             )
         )
 
-    radar = _radar(prefix, rows, refs)
-    documents = await sync_svc.list_documents(db, scope_id)
-    syncs = await sync_svc.list_syncs(db, scope_id, limit=1)
+    radar = _radar(rows, refs)
+    documents = await sync_svc.list_documents(db, test_object_id)
+    syncs = await sync_svc.list_syncs(db, test_object_id, limit=1)
     open_syncs = (
         await db.execute(
             select(TlRequirementSync.id)
             .where(
-                TlRequirementSync.scope_id == scope_id,
+                TlRequirementSync.test_object_id == test_object_id,
                 TlRequirementSync.acknowledged_at.is_(None),
             )
             .limit(1)
         )
     ).first()
-    card = _card(scope, rows, results.env, len(radar), open_syncs is not None)
+    card = _card(test_object, rows, results.env, len(radar), open_syncs is not None)
     contributors = (
         await db.execute(
-            select(TlScope).where(TlScope.requirement_scope_id == scope_id).order_by(TlScope.code)
+            select(TlScope).where(TlScope.test_object_id == test_object_id).order_by(TlScope.code)
         )
     ).scalars()
     return TlTraceDetail(
         **card.model_dump(),
+        reference_env=test_object.reference_env,
+        initiative_summaries=_initiative_summaries(rows),
         contributing_scopes=[
             TlContributingScope(id=c.id, code=c.code, name=c.name) for c in contributors
         ],
@@ -168,13 +173,10 @@ async def build_detail(
     )
 
 
-def _card(
-    scope: TlScope,
+def _aggregate(
     rows: list[TlTraceRequirement],
-    env: str | None,
-    radar_count: int,
-    unacknowledged: bool,
-) -> TlTraceCard:
+) -> tuple[list[TlTraceRequirement], list[TlTraceRequirement], dict[str, TlImportanceCount], dict]:
+    """(brds, srs, importance counts, covered test types) of the testable base of `rows`."""
     brds = [r for r in rows if r.kind == "brd"]
     srs = [r for r in rows if r.kind == "srs"]
     base = [r for r in (brds or srs) if r.testable]  # BRD first: SRS derive from them
@@ -187,12 +189,23 @@ def _card(
         if r.coverage == "covered":
             for t in r.test_types:
                 types[t] = types.get(t, 0) + 1
+    return brds, srs, by_importance, types
+
+
+def _card(
+    test_object: TlTestObject,
+    rows: list[TlTraceRequirement],
+    env: str | None,
+    radar_count: int,
+    unacknowledged: bool,
+) -> TlTraceCard:
+    brds, srs, by_importance, types = _aggregate(rows)
     must = by_importance["must"]
+    initiatives = sorted({r.initiative for r in rows if r.initiative}, key=str.lower)
     return TlTraceCard(
-        scope_id=scope.id,
-        code=scope.code,
-        name=scope.name,
-        prefix=scope.requirement_prefix or "",
+        test_object_id=test_object.id,
+        name=test_object.name,
+        initiatives=initiatives,
         brd_count=len(brds),
         srs_count=len(srs),
         readiness=must.covered_green / must.total if must.total else None,
@@ -204,14 +217,36 @@ def _card(
     )
 
 
+def _initiative_summaries(rows: list[TlTraceRequirement]) -> list[TlInitiativeSummary]:
+    out = []
+    names = sorted({r.initiative for r in rows if r.initiative}, key=str.lower)
+    for name in names:
+        mine = [r for r in rows if r.initiative == name]
+        brds, srs, by_importance, _ = _aggregate(mine)
+        base = [r for r in (brds or srs) if r.testable]
+        must = by_importance["must"]
+        out.append(
+            TlInitiativeSummary(
+                initiative=name,
+                brd_count=len(brds),
+                srs_count=len(srs),
+                readiness=must.covered_green / must.total if must.total else None,
+                covered=sum(r.coverage == "covered" for r in base),
+                must_total=must.total,
+            )
+        )
+    return out
+
+
 def _radar(
-    prefix: str, rows: list[TlTraceRequirement], refs: dict[str, list[trace.ScenarioRef]]
+    rows: list[TlTraceRequirement], refs: dict[str, list[trace.ScenarioRef]]
 ) -> list[TlRadarFinding]:
     out: list[TlRadarFinding] = []
     known = {r.code.lower() for r in rows}
+    initiatives = {r.initiative.lower() for r in rows if r.initiative}
     for tag in sorted(refs):
         match = CODE_RE.match(tag)
-        if tag not in known and match and match.group(1).lower() == prefix.lower():
+        if tag not in known and match and match.group(1).lower() in initiatives:
             names = ", ".join(sorted({r.scenario_tag for r in refs[tag]}))
             out.append(
                 TlRadarFinding(
@@ -242,21 +277,32 @@ def _radar(
     return out
 
 
-async def build_cards(db: AsyncSession, env: str | None = None) -> list[TlTraceCard]:
-    scopes = (
-        await db.execute(
-            select(TlScope).where(TlScope.requirement_prefix.is_not(None)).order_by(TlScope.code)
-        )
-    ).scalars()
+async def build_cards(db: AsyncSession) -> list[TlTraceCard]:
+    """One card per test object that has a scope linked or requirements."""
+    in_use = or_(
+        exists().where(TlScope.test_object_id == TlTestObject.id),
+        exists().where(TlRequirement.test_object_id == TlTestObject.id),
+    )
+    objects = list(
+        (
+            await db.execute(
+                select(TlTestObject).where(in_use).order_by(func.lower(TlTestObject.name))
+            )
+        ).scalars()
+    )
     fields = set(TlTraceCard.model_fields)
     cards = []
-    scopes = list(scopes)
-    # every scenario tag of the hub, loaded once for all the initiatives
-    hub_tags = (await trace.nrt._all_tag_map(db))[0] if scopes else None
-    for scope in scopes:
-        detail = await build_detail(db, scope.id, env, hub_tags=hub_tags)
+    # every scenario tag of the hub, loaded once for all the test objects
+    hub_tags = (await trace.nrt._all_tag_map(db))[0] if objects else None
+    for test_object in objects:
+        detail = await build_detail(db, test_object.id, hub_tags=hub_tags)
         cards.append(TlTraceCard(**detail.model_dump(include=fields)))
     return cards
+
+
+def csv_filename(detail: TlTraceDetail) -> str:
+    slug = re.sub(r"[^A-Za-z0-9]+", "-", detail.name).strip("-").lower() or "test-object"
+    return f"tracciabilita-{slug}.csv"
 
 
 def _safe(value: object) -> str:
@@ -270,6 +316,7 @@ def to_csv(detail: TlTraceDetail) -> str:
     writer.writerow(
         [
             "code",
+            "initiative",
             "kind",
             "title",
             "importance",
@@ -287,6 +334,7 @@ def to_csv(detail: TlTraceDetail) -> str:
         writer.writerow(
             [
                 _safe(r.code),
+                _safe(r.initiative),
                 r.kind,
                 _safe(r.title),
                 r.importance,

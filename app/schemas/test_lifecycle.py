@@ -61,20 +61,7 @@ def _check_epic_key(value: str | None) -> str | None:
     return value
 
 
-_PREFIX_RE = re.compile(r"^[A-Za-z0-9]+-\d+$")
-_REFERENCE_ENVS = ("DEV", "UAT", "PROD")
-
-
-def _check_requirement_prefix(value: str | None) -> str | None:
-    """Initiative prefix of the requirement ids (`PFM-1`); empty clears it."""
-    if value is None:
-        return None
-    value = value.strip()
-    if not value:
-        return None
-    if len(value) > 32 or not _PREFIX_RE.match(value):
-        raise ValueError("Prefisso non valido: atteso formato come PFM-1")
-    return value
+_REFERENCE_ENVS = ("DEV", "UAT", "PROD", "ALL")
 
 
 def _check_reference_env(value: str | None) -> str | None:
@@ -84,8 +71,15 @@ def _check_reference_env(value: str | None) -> str | None:
     if not value:
         return None
     if value not in _REFERENCE_ENVS:
-        raise ValueError("Ambiente di riferimento non valido: DEV, UAT o PROD")
+        raise ValueError("Ambiente di riferimento non valido: DEV, UAT, PROD o ALL")
     return value
+
+
+def _check_test_object(value: str | None) -> str | None:
+    if value is None:
+        return None
+    value = value.strip()
+    return value or None
 
 
 def _check_component(value: str | None) -> str | None:
@@ -105,15 +99,13 @@ class TlScopeCreate(BaseModel):
     owner_team: str | None = None
     jira_qa_epic_key: str | None = None
     jira_component: str | None = None
-    requirement_prefix: str | None = None
-    reference_env: str | None = None
-    requirement_scope_id: uuid.UUID | None = None
+    # name of the component under test the scope is linked to (one of the candidates)
+    test_object: str | None = None
 
     _validate_code = field_validator("code")(_check_scope_code)
     _validate_epic = field_validator("jira_qa_epic_key")(_check_epic_key)
     _validate_component = field_validator("jira_component")(_check_component)
-    _validate_prefix = field_validator("requirement_prefix")(_check_requirement_prefix)
-    _validate_env = field_validator("reference_env")(_check_reference_env)
+    _validate_test_object = field_validator("test_object")(_check_test_object)
 
 
 class TlScopeUpdate(BaseModel):
@@ -124,14 +116,11 @@ class TlScopeUpdate(BaseModel):
     owner_team: str | None = None
     jira_qa_epic_key: str | None = None
     jira_component: str | None = None
-    requirement_prefix: str | None = None
-    reference_env: str | None = None
-    requirement_scope_id: uuid.UUID | None = None
+    test_object: str | None = None
 
     _validate_epic = field_validator("jira_qa_epic_key")(_check_epic_key)
     _validate_component = field_validator("jira_component")(_check_component)
-    _validate_prefix = field_validator("requirement_prefix")(_check_requirement_prefix)
-    _validate_env = field_validator("reference_env")(_check_reference_env)
+    _validate_test_object = field_validator("test_object")(_check_test_object)
 
     @field_validator("code")
     @classmethod
@@ -144,6 +133,25 @@ class TlScopeUpdate(BaseModel):
         if value is None:
             raise ValueError("Il nome non può essere nullo")
         return value
+
+
+class TlTestObjectOut(BaseModel):
+    """A component under test: `id` is None while no scope or requirement uses it yet."""
+
+    id: uuid.UUID | None = None
+    name: str
+    scope_count: int = 0
+    reference_env: str | None = None
+
+
+class TlTestObjectPatch(BaseModel):
+    """Only the fields sent are changed. `name` must be a candidate; if a test object with that
+    name already exists the two are merged."""
+
+    reference_env: str | None = None
+    name: str | None = None
+
+    _validate_env = field_validator("reference_env")(_check_reference_env)
 
 
 class TlMoveRequest(BaseModel):
@@ -186,9 +194,9 @@ class TlScopeOut(BaseModel):
     owner_team: str | None = None
     jira_qa_epic_key: str | None = None
     jira_component: str | None = None
-    requirement_prefix: str | None = None
-    reference_env: str | None = None
-    requirement_scope_id: uuid.UUID | None = None
+    test_object_id: uuid.UUID | None = None
+    # name of the linked test object (filled by the service)
+    test_object: str | None = None
     next_feature_number: int
     created_at: datetime
     updated_at: datetime
@@ -1072,10 +1080,12 @@ class TlRequirementOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: uuid.UUID
-    scope_id: uuid.UUID
+    test_object_id: uuid.UUID
     document_id: uuid.UUID | None = None
     kind: RequirementKindLit
     code: str
+    # the initiative the code belongs to (`PFM-1`); None for a non-standard imported id
+    initiative: str | None = None
     doc_ref: str | None = None
     title: str
     description: str
@@ -1093,22 +1103,44 @@ class TlRequirementOut(BaseModel):
     srs_ids: list[uuid.UUID] = []
 
 
+_INITIATIVE_RE = re.compile(r"^[A-Za-z0-9]+-\d+$")
+
+
+def _check_initiative(value: str | None) -> str | None:
+    if value is None:
+        return None
+    value = value.strip()
+    if not value:
+        return None
+    if len(value) > 32 or not _INITIATIVE_RE.match(value):
+        raise ValueError("Iniziativa non valida: atteso un formato come PFM-1")
+    return value
+
+
 class TlDocumentCreate(BaseModel):
     kind: Literal["brd", "srs"]
     url: str
     actor_email: str | None = None
+    initiative: str | None = None
+
+    _validate_initiative = field_validator("initiative")(_check_initiative)
 
 
 class TlSyncRequest(BaseModel):
     actor_email: str | None = None
+    initiative: str | None = None
+
+    _validate_initiative = field_validator("initiative")(_check_initiative)
 
 
 class TlDocumentOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: uuid.UUID
-    scope_id: uuid.UUID
+    test_object_id: uuid.UUID
     kind: Literal["brd", "srs"]
+    # the initiative of the requirement ids in the document; known after the first sync
+    initiative: str | None = None
     url: str
     confluence_page_id: str | None = None
     title: str | None = None
@@ -1126,7 +1158,7 @@ class TlSyncDiff(BaseModel):
 
 class TlSyncOut(BaseModel):
     id: uuid.UUID
-    scope_id: uuid.UUID
+    test_object_id: uuid.UUID
     document_id: uuid.UUID | None = None
     actor: str
     created_at: datetime
@@ -1160,7 +1192,7 @@ class TlTraceScenario(BaseModel):
     run_at: datetime | None = None
     allure_url: str | None = None
     via_srs: str | None = None  # code of the SRS the scenario is tagged with (BRD rows only)
-    scope_code: str | None = None  # the scope holding the scenario (it can contribute to an initiative)
+    scope_code: str | None = None  # the scope holding the scenario (a test object has several)
 
 
 class TlTraceExternal(BaseModel):
@@ -1181,6 +1213,8 @@ class TlTraceResult(BaseModel):
 
 class TlTraceRequirement(TlRequirementOut):
     coverage: Literal["none", "planned", "hollow", "covered"] = "none"
+    # result state in each environment of the latest runs (green | amber | red | grey)
+    env_states: dict[str, str] = {}
     test_types: list[str] = []
     scenarios: list[TlTraceScenario] = []
     result: TlTraceResult
@@ -1203,10 +1237,11 @@ class TlImportanceCount(BaseModel):
 
 
 class TlTraceCard(BaseModel):
-    scope_id: uuid.UUID
-    code: str
+    """One card per test object."""
+
+    test_object_id: uuid.UUID
     name: str
-    prefix: str
+    initiatives: list[str] = []
     brd_count: int
     srs_count: int
     readiness: float | None = None
@@ -1223,7 +1258,19 @@ class TlContributingScope(BaseModel):
     name: str
 
 
+class TlInitiativeSummary(BaseModel):
+    initiative: str
+    brd_count: int
+    srs_count: int
+    # share of the initiative's testable MUST requirements covered and green (None without MUST)
+    readiness: float | None = None
+    covered: int = 0  # testable requirements (BRD first) of the initiative that are covered
+    must_total: int = 0
+
+
 class TlTraceDetail(TlTraceCard):
+    reference_env: str | None = None
+    initiative_summaries: list[TlInitiativeSummary] = []
     contributing_scopes: list[TlContributingScope] = []
     environments_available: list[str] = []
     documents: list[TlDocumentOut] = []

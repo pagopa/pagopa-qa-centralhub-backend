@@ -88,6 +88,7 @@ from app.services.test_lifecycle import restore_header as restore_svc
 from app.services.test_lifecycle import reviews as reviews_svc
 from app.services.test_lifecycle import scopes as scopes_svc
 from app.services.test_lifecycle import tag_cleanup as tag_cleanup_svc
+from app.services.test_lifecycle import test_objects as test_objects_svc
 from app.services.test_lifecycle import workflow as workflow_svc
 from app.services.test_lifecycle.actors import UnknownActorError, resolve_actor
 from app.services.test_lifecycle.category_tags import category_tags
@@ -98,18 +99,12 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
-def _link_invalid(exc: scopes_svc.ScopeLinkError) -> HTTPException:
+def _test_object_unknown() -> HTTPException:
     return HTTPException(
-        status_code=409, detail={"code": "scope_link_invalid", "message": exc.message}
-    )
-
-
-def _prefix_conflict() -> HTTPException:
-    return HTTPException(
-        status_code=409,
+        status_code=422,
         detail={
-            "code": "scope_prefix_conflict",
-            "message": "Esiste già un ambito con questo prefisso requisiti",
+            "code": "test_object_unknown",
+            "message": "Test object sconosciuto: scegline uno dall'elenco",
         },
     )
 
@@ -131,10 +126,8 @@ async def create_scope(body: TlScopeCreate, db: DbDep) -> TlScopeOut:
                 "message": "Esiste già un ambito con questo codice",
             },
         ) from exc
-    except scopes_svc.ScopePrefixConflictError as exc:
-        raise _prefix_conflict() from exc
-    except scopes_svc.ScopeLinkError as exc:
-        raise _link_invalid(exc) from exc
+    except test_objects_svc.TestObjectUnknownError as exc:
+        raise _test_object_unknown() from exc
     except (jira_tasks_svc.JiraIssueNotFound, jira_tasks_svc.JiraNotAnEpic) as exc:
         raise _translate(exc) from exc
     return await scopes_svc.get_scope_out(db, scope)
@@ -152,18 +145,8 @@ async def update_scope(scope_id: uuid.UUID, body: TlScopeUpdate, db: DbDep) -> T
         raise HTTPException(status_code=404, detail="Ambito non trovato") from exc
     except (scopes_svc.ScopeCodeBlockedError, rekey_svc.MigrationRunningError) as exc:
         raise _translate(exc) from exc
-    except scopes_svc.ScopePrefixConflictError as exc:
-        raise _prefix_conflict() from exc
-    except scopes_svc.ScopeLinkError as exc:
-        raise _link_invalid(exc) from exc
-    except scopes_svc.ScopePrefixFrozenError as exc:
-        raise HTTPException(
-            status_code=409,
-            detail={
-                "code": "scope_prefix_frozen",
-                "message": "Il prefisso non si può cambiare: l'ambito ha già dei requisiti",
-            },
-        ) from exc
+    except test_objects_svc.TestObjectUnknownError as exc:
+        raise _test_object_unknown() from exc
     except scopes_svc.ScopeCodeConflictError as exc:
         raise HTTPException(
             status_code=409,
