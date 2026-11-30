@@ -161,6 +161,7 @@ async def get_nrts(db: DbDep, test_object: Annotated[str| None, Query()] = None,
     page_size: Annotated[int, Query(ge=1, le=100)] = 50,
     revision_result: Annotated[RevisionResultEnum | None, Query()] = None,
     ticket_status: Annotated[str | None, Query()] = None,
+    with_tickets: Annotated[bool, Query()] = False,
     ):
     try:
         nrts, total = await test_metrics_svc.get_nrts(
@@ -171,6 +172,7 @@ async def get_nrts(db: DbDep, test_object: Annotated[str| None, Query()] = None,
             page_size,
             revision_result=revision_result,
             ticket_status=ticket_status,
+            with_tickets=with_tickets,
         )
     except Exception as e:
         raise HTTPException(

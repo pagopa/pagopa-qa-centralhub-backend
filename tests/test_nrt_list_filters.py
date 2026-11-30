@@ -45,6 +45,40 @@ async def test_ticket_status_matches_either_ticket_case_insensitively(
     assert total == 3
 
 
+async def test_with_tickets_returns_runs_linked_to_at_least_one_ticket(
+    db: AsyncSession, seed: Seed
+) -> None:
+    product_only = await seed.run(product="PQ-1")
+    qa_only = await seed.run(qa="PQ-2", qa_status="Done")
+    both = await seed.run(product="PQ-3", product_status="Backlog", qa="PQ-4")
+    await seed.run()
+    await seed.run(product="", qa="   ")
+
+    ids, total = await _ids(db, seed, with_tickets=True)
+
+    assert ids == {product_only.id, qa_only.id, both.id}
+    assert total == 3
+
+
+async def test_with_tickets_false_does_not_filter(db: AsyncSession, seed: Seed) -> None:
+    linked = await seed.run(product="PQ-1")
+    unlinked = await seed.run()
+
+    ids, total = await _ids(db, seed, with_tickets=False)
+
+    assert ids == {linked.id, unlinked.id}
+    assert total == 2
+
+
+async def test_with_tickets_combines_with_the_ticket_status(db: AsyncSession, seed: Seed) -> None:
+    done = await seed.run(product="PQ-1", product_status="Done")
+    await seed.run(product="PQ-2", product_status="Backlog")
+
+    ids, _ = await _ids(db, seed, with_tickets=True, ticket_status="Done")
+
+    assert ids == {done.id}
+
+
 async def test_filters_combine_and_pagination_total_follows_them(
     db: AsyncSession, seed: Seed
 ) -> None:
@@ -70,6 +104,14 @@ async def test_endpoint_passes_the_filters_to_the_service(client: AsyncClient) -
         await client.get(URL, params={"revision_result": "KO", "ticket_status": "Done"})
     assert mock.await_args.kwargs["revision_result"] == Outcome.KO
     assert mock.await_args.kwargs["ticket_status"] == "Done"
+    assert mock.await_args.kwargs["with_tickets"] is False
+
+
+async def test_endpoint_passes_with_tickets(client: AsyncClient) -> None:
+    mock = AsyncMock(return_value=([], 0))
+    with patch.object(svc, "get_nrts", mock):
+        await client.get(URL, params={"with_tickets": "true"})
+    assert mock.await_args.kwargs["with_tickets"] is True
 
 
 async def test_endpoint_rejects_an_unknown_outcome(client: AsyncClient) -> None:

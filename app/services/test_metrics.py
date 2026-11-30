@@ -111,6 +111,7 @@ async def get_nrts(
     size: int = 20,
     revision_result: RevisionResultEnum | None = None,
     ticket_status: str | None = None,
+    with_tickets: bool = False,
 ) -> tuple[list[NrtListObject], int]:
     try:
         stmt = (
@@ -140,6 +141,15 @@ async def get_nrts(
         if revision_result is not None:
             count_stmt = count_stmt.where(TestRun.revision_result == revision_result)
             stmt = stmt.where(TestRun.revision_result == revision_result)
+
+        if with_tickets:
+            # Runs linked to at least one ticket, whatever its status.
+            is_linked = or_(
+                func.length(func.trim(func.coalesce(TestRun.product_issue, ""))) > 0,
+                func.length(func.trim(func.coalesce(TestRun.qa_issue, ""))) > 0,
+            )
+            count_stmt = count_stmt.where(is_linked)
+            stmt = stmt.where(is_linked)
 
         if ticket_status:
             # A run matches when at least one of its two tickets has the status.
