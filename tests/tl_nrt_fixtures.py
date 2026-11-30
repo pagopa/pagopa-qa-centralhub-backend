@@ -21,26 +21,28 @@ from tests._db import TestSession
 
 class NrtData:
     def __init__(self) -> None:
-        self.suite_id: uuid.UUID | None = None
+        self.test_object = f"tl-nrt-{uuid.uuid4().hex[:8]}"
+        self.suite_ids: dict[tuple[str, str], uuid.UUID] = {}
         self.base = datetime(2026, 11, 1, 8, 0, tzinfo=UTC)
         self._n = 0
 
-    async def suite(self) -> uuid.UUID:
-        if self.suite_id is None:
+    async def suite(self, test_type: str = "NRT", version: str = "1") -> uuid.UUID:
+        key = (test_type, version)
+        if key not in self.suite_ids:
             async with TestSession() as s:
                 suite = TestSuite(
-                    test_object=f"tl-nrt-{uuid.uuid4().hex[:8]}", test_type="NRT",
-                    test_object_version="1",
+                    test_object=self.test_object, test_type=test_type, test_object_version=version
                 )
                 s.add(suite)
                 await s.commit()
-                self.suite_id = suite.id
-        return self.suite_id
+                self.suite_ids[key] = suite.id
+        return self.suite_ids[key]
 
     async def run(self, env: str = "UAT", executions: list[tuple[str | None, str]] = (),
-                  name: str = "Scenario", **report: Any) -> uuid.UUID:
+                  name: str = "Scenario", *, test_type: str = "NRT", version: str = "1",
+                  **report: Any) -> uuid.UUID:
         """Una run con esecuzioni (tag senza @ o None, stato)."""
-        suite_id = await self.suite()
+        suite_id = await self.suite(test_type, version)
         self._n += 1
         async with TestSession() as s:
             run = TestRun(
@@ -64,9 +66,9 @@ class NrtData:
             return run.id
 
     async def cleanup(self) -> None:
-        if self.suite_id is not None:
+        if self.suite_ids:
             async with TestSession() as s:
-                await s.execute(delete(TestSuite).where(TestSuite.id == self.suite_id))
+                await s.execute(delete(TestSuite).where(TestSuite.id.in_(self.suite_ids.values())))
                 await s.commit()
 
 

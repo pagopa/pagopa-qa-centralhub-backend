@@ -30,6 +30,7 @@ from app.api.v1 import (
     suites,
     test_lifecycle,
     test_lifecycle_migration,
+    test_lifecycle_test_objects,
     test_lifecycle_traceability,
     test_metrics,
     tm,
@@ -69,6 +70,9 @@ router.include_router(meta.router, prefix="/meta", tags=["meta"])
 router.include_router(test_lifecycle.router, prefix="/test-lifecycle", tags=["test-lifecycle"])
 router.include_router(
     test_lifecycle_migration.router, prefix="/test-lifecycle", tags=["test-lifecycle"]
+)
+router.include_router(
+    test_lifecycle_test_objects.router, prefix="/test-lifecycle", tags=["test-lifecycle"]
 )
 router.include_router(
     test_lifecycle_traceability.router, prefix="/test-lifecycle", tags=["test-lifecycle"]

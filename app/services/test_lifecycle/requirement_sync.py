@@ -28,6 +28,7 @@ from app.models.test_lifecycle import (
     TlRequirementOrigin,
     TlRequirementSync,
     TlScope,
+    TlTestObject,
 )
 from app.schemas.test_lifecycle import (
     TlDocumentOut,
@@ -41,10 +42,10 @@ from app.services.test_lifecycle.requirement_parser import (
     parse_requirements_page,
 )
 from app.services.test_lifecycle.requirements import CODE_RE
-from app.services.test_lifecycle.traceability import initiative_scope_ids
 
 _PAGE_ID_RE = re.compile(r"/pages/(\d+)(?:/|$|\?)")
 _PAGE_ID_QUERY_RE = re.compile(r"[?&]pageId=(\d+)")
+_TITLE_INITIATIVE_RE = re.compile(r"\[\s*([A-Za-z0-9]+-\d+)\b")
 _HASHED = ("title", "description", "importance", "req_type")
 
 
@@ -56,17 +57,19 @@ class DocumentUrlError(Exception):
     pass
 
 
-class DocumentScopeError(Exception):
-    """The scope cannot hold documents (no requirement prefix)."""
-
-
 class SyncRejectedError(Exception):
-    """The document cannot be applied; `conflict` marks code clashes (409) vs bad content (422)."""
+    """The document cannot be applied; `conflict` marks code clashes (409) vs bad content (422).
 
-    def __init__(self, message: str, *, conflict: bool = False) -> None:
+    `code` is the machine-readable reason the API reports (`sync_rejected` by default).
+    """
+
+    def __init__(
+        self, message: str, *, conflict: bool = False, code: str = "sync_rejected"
+    ) -> None:
         super().__init__(message)
         self.message = message
         self.conflict = conflict
+        self.code = code
 
 
 class SyncNotFoundError(Exception):
@@ -80,68 +83,89 @@ def page_id_of(url: str) -> str:
     return match.group(1)
 
 
+def infer_initiative(codes: list[str], title: str | None) -> str | None:
+    """The initiative of a document: the most frequent standard prefix among its ids (ties go to
+    the one that comes first), else the id in a leading bracket of its title (`[PFM-1 ...]`)."""
+    counts: dict[str, int] = {}
+    spelling: dict[str, str] = {}
+    for code in codes:
+        match = CODE_RE.match(code)
+        if match:
+            key = match.group(1).lower()
+            counts[key] = counts.get(key, 0) + 1
+            spelling.setdefault(key, match.group(1))
+    if counts:
+        best = max(counts, key=lambda k: counts[k])  # max keeps the first of equal counts
+        return spelling[best]
+    found = _TITLE_INITIATIVE_RE.search(title or "")
+    return found.group(1) if found else None
+
+
 def _doc_out(doc: TlRequirementDocument, count: int = 0) -> TlDocumentOut:
     out = TlDocumentOut.model_validate(doc)
     out.requirement_count = count
     return out
 
 
-async def _counts(db: AsyncSession, scope_id: uuid.UUID) -> dict[uuid.UUID, int]:
+async def _counts(db: AsyncSession, test_object_id: uuid.UUID) -> dict[uuid.UUID, int]:
     rows = (
         await db.execute(
             select(TlRequirement.document_id, func.count())
-            .where(TlRequirement.scope_id == scope_id, TlRequirement.document_id.is_not(None))
+            .where(
+                TlRequirement.test_object_id == test_object_id,
+                TlRequirement.document_id.is_not(None),
+            )
             .group_by(TlRequirement.document_id)
         )
     ).all()
     return {doc_id: n for doc_id, n in rows}
 
 
-async def list_documents(db: AsyncSession, scope_id: uuid.UUID) -> list[TlDocumentOut]:
+async def list_documents(db: AsyncSession, test_object_id: uuid.UUID) -> list[TlDocumentOut]:
     docs = (
         await db.execute(
             select(TlRequirementDocument)
-            .where(TlRequirementDocument.scope_id == scope_id)
+            .where(TlRequirementDocument.test_object_id == test_object_id)
             .order_by(TlRequirementDocument.kind, TlRequirementDocument.created_at)
         )
     ).scalars()
-    counts = await _counts(db, scope_id)
+    counts = await _counts(db, test_object_id)
     return [_doc_out(d, counts.get(d.id, 0)) for d in docs]
 
 
 async def add_document(
-    db: AsyncSession, scope_id: uuid.UUID, kind: str, url: str
+    db: AsyncSession,
+    test_object_id: uuid.UUID,
+    kind: str,
+    url: str,
+    initiative: str | None = None,
 ) -> TlRequirementDocument:
-    scope = await db.get(TlScope, scope_id)
-    if scope is None:
-        raise DocumentNotFoundError(str(scope_id))
-    if not scope.requirement_prefix:
-        raise DocumentScopeError("Imposta prima il prefisso requisiti dell'ambito")
+    if await db.get(TlTestObject, test_object_id) is None:
+        raise DocumentNotFoundError(str(test_object_id))
     url = url.strip()
     page_id = page_id_of(url)
     doc_kind = TlDocumentKind(kind)
-    existing = list(
-        (
-            await db.execute(
-                select(TlRequirementDocument).where(
-                    TlRequirementDocument.scope_id == scope_id,
-                    TlRequirementDocument.kind == doc_kind,
-                )
+    doc = (
+        await db.execute(
+            select(TlRequirementDocument).where(
+                TlRequirementDocument.test_object_id == test_object_id,
+                TlRequirementDocument.confluence_page_id == page_id,
             )
-        ).scalars()
-    )
-    if doc_kind == TlDocumentKind.BRD and existing:
-        doc = existing[0]  # one BRD per scope: a new link replaces the source
-        doc.url, doc.confluence_page_id = url, page_id
+        )
+    ).scalar_one_or_none()
+    if doc is None:
+        doc = TlRequirementDocument(
+            test_object_id=test_object_id,
+            kind=doc_kind,
+            url=url,
+            confluence_page_id=page_id,
+            initiative=initiative,
+        )
+        db.add(doc)
     else:
-        doc = next((d for d in existing if d.confluence_page_id == page_id), None)
-        if doc is None:
-            doc = TlRequirementDocument(
-                scope_id=scope_id, kind=doc_kind, url=url, confluence_page_id=page_id
-            )
-            db.add(doc)
-        else:
-            doc.url = url
+        doc.url = url
+        if initiative:
+            doc.initiative = initiative
     await db.commit()
     await db.refresh(doc)
     return doc
@@ -151,7 +175,7 @@ async def get_document_out(db: AsyncSession, document_id: uuid.UUID) -> TlDocume
     doc = await db.get(TlRequirementDocument, document_id)
     if doc is None:
         raise DocumentNotFoundError(str(document_id))
-    return _doc_out(doc, (await _counts(db, doc.scope_id)).get(doc.id, 0))
+    return _doc_out(doc, (await _counts(db, doc.test_object_id)).get(doc.id, 0))
 
 
 async def delete_document(db: AsyncSession, document_id: uuid.UUID) -> None:
@@ -198,25 +222,24 @@ def _ref(parsed: ParsedRequirement) -> str:
     return parsed.doc_ref[:_DOC_REF_MAX]
 
 
-def _placeholder_code(doc_ref: str, prefix: str) -> str:
+def _placeholder_code(doc_ref: str, initiative: str) -> str:
     """Code of a requirement whose document id is not a valid tag: namespaced by the initiative, so
     two initiatives can use the same free-text id, until the user assigns a real code."""
     slug = re.sub(r"[^A-Za-z0-9_-]+", "-", doc_ref).strip("-") or "id"
-    return f"{prefix}_X_{slug}"[:_CODE_MAX]
+    return f"{initiative}_X_{slug}"[:_CODE_MAX]
 
 
-def _code_for(parsed: ParsedRequirement, doc_kind: str, prefix: str) -> tuple[str, bool]:
-    """(code, is_standard) of a parsed requirement; raises for ids of another initiative."""
+def _code_for(
+    parsed: ParsedRequirement, doc_kind: str, initiative: str
+) -> tuple[str, bool] | None:
+    """(code, is_standard) of a parsed requirement; None for an id of another initiative."""
     match = CODE_RE.match(parsed.doc_ref)
     if match is None:
         if doc_kind == "brd":
             raise SyncRejectedError(f"Identificativo non valido nel documento: {parsed.doc_ref}")
-        return _placeholder_code(parsed.doc_ref, prefix), False
-    if match.group(1).lower() != prefix.lower():
-        raise SyncRejectedError(
-            f"Il documento contiene identificativi con prefisso {match.group(1)} "
-            f"({parsed.doc_ref}) ma l'ambito usa {prefix}"
-        )
+        return _placeholder_code(parsed.doc_ref, initiative), False
+    if match.group(1).lower() != initiative.lower():
+        return None
     if match.group(2).lower() != doc_kind:
         raise SyncRejectedError(
             f"{parsed.doc_ref} non è un identificativo {doc_kind.upper()} "
@@ -225,12 +248,16 @@ def _code_for(parsed: ParsedRequirement, doc_kind: str, prefix: str) -> tuple[st
     return parsed.doc_ref, True
 
 
-async def _tagged_codes(db: AsyncSession, scope_id: uuid.UUID, codes: list[str]) -> set[str]:
-    """Lower-case requirement codes (among `codes`) carried by any scenario of the initiative
-    (its own scope and the scopes that contribute to it)."""
+async def _tagged_codes(db: AsyncSession, test_object_id: uuid.UUID, codes: list[str]) -> set[str]:
+    """Lower-case requirement codes (among `codes`) carried by any scenario of the scopes linked
+    to the test object."""
     if not codes:
         return set()
-    scope_ids = await initiative_scope_ids(db, scope_id)
+    scope_ids = list(
+        (
+            await db.execute(select(TlScope.id).where(TlScope.test_object_id == test_object_id))
+        ).scalars()
+    )
     rows = await db.execute(
         text(
             "SELECT DISTINCT lower(t.v) FROM qachub.tl_scenario_contents c "
@@ -249,7 +276,7 @@ def _sync_out(row: TlRequirementSync, warnings: list[str] | None = None) -> TlSy
     stored_warnings = diff.pop("warnings", [])
     return TlSyncOut(
         id=row.id,
-        scope_id=row.scope_id,
+        test_object_id=row.test_object_id,
         document_id=row.document_id,
         actor=row.actor,
         created_at=row.created_at,
@@ -260,23 +287,57 @@ def _sync_out(row: TlRequirementSync, warnings: list[str] | None = None) -> TlSy
 
 
 async def sync_document(
-    db: AsyncSession, document_id: uuid.UUID, actor_email: str | None, client: Any = None
+    db: AsyncSession,
+    document_id: uuid.UUID,
+    actor_email: str | None,
+    client: Any = None,
+    initiative: str | None = None,
 ) -> TlSyncOut:
     doc = await db.get(TlRequirementDocument, document_id)
     if doc is None:
         raise DocumentNotFoundError(str(document_id))
-    scope = await db.get(TlScope, doc.scope_id)
-    prefix = scope.requirement_prefix if scope else None
-    if scope is None or not prefix:
-        raise DocumentScopeError("Imposta prima il prefisso requisiti dell'ambito")
-    scope_id, doc_id, kind = scope.id, doc.id, doc.kind.value
+    test_object_id, doc_id, kind = doc.test_object_id, doc.id, doc.kind.value
+    known_initiative, known_title = doc.initiative, doc.title
     page_id = doc.confluence_page_id or page_id_of(doc.url)
     # nothing is written before the page is read and understood
     await db.rollback()
     page = await (client or confluence_mod.get_confluence_client()).get_page(page_id)
     parsed = parse_requirements_page(page.storage, kind)  # RequirementParseError
 
-    entries = [(p, *_code_for(p, kind, prefix)) for p in parsed.requirements]
+    resolved = (
+        initiative
+        or known_initiative
+        or infer_initiative([p.doc_ref for p in parsed.requirements], page.title or known_title)
+    )
+    if not resolved:
+        raise SyncRejectedError(
+            "Non riesco a ricavare l'iniziativa dal documento: indicala (ad esempio PFM-1)",
+            code="initiative_required",
+        )
+    standard = [p.doc_ref for p in parsed.requirements if CODE_RE.match(p.doc_ref)]
+    if (
+        not initiative
+        and standard
+        and not any(CODE_RE.match(c).group(1).lower() == resolved.lower() for c in standard)
+    ):
+        # every code of the page belongs to another initiative: syncing would wipe the document
+        raise SyncRejectedError(
+            "I codici del documento appartengono all'iniziativa "
+            f"{infer_initiative(standard, None)}, non a {resolved}: se è corretto, indica "
+            "l'iniziativa nuova e sincronizza di nuovo",
+            code="initiative_mismatch",
+        )
+    warnings = list(parsed.warnings)
+    entries: list[tuple[ParsedRequirement, str, bool]] = []
+    for p in parsed.requirements:
+        coded = _code_for(p, kind, resolved)
+        if coded is None:
+            warnings.append(
+                f"{p.doc_ref}: appartiene a un'altra iniziativa "
+                f"(il documento è {resolved}), ignorato"
+            )
+            continue
+        entries.append((p, *coded))
 
     # the document may have been removed while Confluence was read; lock it against a parallel sync
     doc = (
@@ -290,6 +351,24 @@ async def sync_document(
     if doc is None:
         await db.rollback()
         raise DocumentNotFoundError(str(doc_id))
+    if kind == "brd":
+        other_brd = (
+            await db.execute(
+                select(TlRequirementDocument.id).where(
+                    TlRequirementDocument.test_object_id == test_object_id,
+                    TlRequirementDocument.kind == TlDocumentKind.BRD,
+                    TlRequirementDocument.id != doc_id,
+                    func.lower(TlRequirementDocument.initiative) == resolved.lower(),
+                )
+            )
+        ).first()
+        if other_brd is not None:
+            await db.rollback()
+            raise SyncRejectedError(
+                f"Esiste già un BRD per l'iniziativa {resolved}: "
+                "rimuovilo prima di importarne un altro",
+                conflict=True,
+            )
     rows = list(
         (
             await db.execute(
@@ -336,7 +415,7 @@ async def sync_document(
         if row is None:
             db.add(
                 TlRequirement(
-                    scope_id=scope_id,
+                    test_object_id=test_object_id,
                     document_id=doc_id,
                     kind=TlRequirementKind(kind),
                     code=code,
@@ -398,20 +477,21 @@ async def sync_document(
             row.doc_state = TlRequirementDocState.MISSING_IN_DOCUMENT
             diff["removed"].append(row.code)
 
-    tagged = await _tagged_codes(db, scope_id, [r.code for r in changed_rows])
+    tagged = await _tagged_codes(db, test_object_id, [r.code for r in changed_rows])
     for row in changed_rows:
         if row.code.lower() in tagged:
             row.review_needed = True
 
     now = datetime.now(UTC)
     doc.title, doc.doc_version = page.title, page.version
+    doc.initiative = resolved
     doc.last_synced_at, doc.last_synced_by = now, actor_email
     nothing = not (diff["added"] or diff["changed"] or diff["removed"])
     record = TlRequirementSync(
-        scope_id=scope_id,
+        test_object_id=test_object_id,
         document_id=doc_id,
         actor=actor_email or "system",
-        diff={**diff, "warnings": parsed.warnings},
+        diff={**diff, "warnings": warnings},
         acknowledged_at=now if nothing else None,
     )
     db.add(record)
@@ -426,11 +506,13 @@ async def sync_document(
     return _sync_out(record)
 
 
-async def list_syncs(db: AsyncSession, scope_id: uuid.UUID, limit: int = 20) -> list[TlSyncOut]:
+async def list_syncs(
+    db: AsyncSession, test_object_id: uuid.UUID, limit: int = 20
+) -> list[TlSyncOut]:
     rows = (
         await db.execute(
             select(TlRequirementSync)
-            .where(TlRequirementSync.scope_id == scope_id)
+            .where(TlRequirementSync.test_object_id == test_object_id)
             .order_by(TlRequirementSync.created_at.desc(), TlRequirementSync.id)
             .limit(limit)
         )
@@ -449,11 +531,15 @@ async def acknowledge_sync(db: AsyncSession, sync_id: uuid.UUID) -> TlSyncOut:
     return _sync_out(row)
 
 
-async def link_suggestions(db: AsyncSession, scope_id: uuid.UUID) -> list[TlLinkSuggestion]:
-    """SRS that quote a BRD of the scope in their text or notes and are not linked to it yet."""
+async def link_suggestions(
+    db: AsyncSession, test_object_id: uuid.UUID
+) -> list[TlLinkSuggestion]:
+    """SRS that quote a BRD of the test object in their text or notes and are not linked yet."""
     rows = list(
         (
-            await db.execute(select(TlRequirement).where(TlRequirement.scope_id == scope_id))
+            await db.execute(
+                select(TlRequirement).where(TlRequirement.test_object_id == test_object_id)
+            )
         ).scalars()
     )
     srs_rows = [r for r in rows if r.kind == TlRequirementKind.SRS]
@@ -464,7 +550,7 @@ async def link_suggestions(db: AsyncSession, scope_id: uuid.UUID) -> list[TlLink
             await db.execute(
                 select(TlRequirementLink)
                 .join(TlRequirement, TlRequirement.id == TlRequirementLink.srs_id)
-                .where(TlRequirement.scope_id == scope_id)
+                .where(TlRequirement.test_object_id == test_object_id)
             )
         ).scalars()
     }

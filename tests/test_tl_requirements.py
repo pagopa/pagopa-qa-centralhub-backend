@@ -15,14 +15,7 @@ from app.models.test_lifecycle import (
 )
 from tests._db import TestSession
 from tests.test_tl_features import BASE, _use_test_db, actor, scope  # noqa: F401
-
-
-@pytest.fixture
-async def initiative(client, scope):
-    prefix = "Q" + uuid.uuid4().hex[:6].upper() + "-1"
-    resp = await client.patch(f"{BASE}/scopes/{scope['id']}", json={"requirement_prefix": prefix})
-    assert resp.status_code == 200, resp.text
-    return {"scope": scope, "prefix": prefix}
+from tests.tl_test_object_fixtures import initiative  # noqa: F401
 
 
 async def _create(client, initiative, kind="brd", n=1, **extra):
@@ -35,7 +28,7 @@ async def _create(client, initiative, kind="brd", n=1, **extra):
         "importance": "must",
         **extra,
     }
-    return await client.post(f"{BASE}/scopes/{initiative['scope']['id']}/requirements", json=body)
+    return await client.post(f"{BASE}/test-objects/{initiative['test_object']['id']}/requirements", json=body)
 
 
 async def test_create_and_list_a_manual_requirement(client, initiative):
@@ -44,27 +37,48 @@ async def test_create_and_list_a_manual_requirement(client, initiative):
     data = resp.json()
     assert data["origin"] == "manual"
     assert data["testable"] is True
-    listed = await client.get(f"{BASE}/scopes/{initiative['scope']['id']}/requirements")
+    listed = await client.get(f"{BASE}/test-objects/{initiative['test_object']['id']}/requirements")
     assert [r["code"] for r in listed.json()] == [data["code"]]
+    assert data["initiative"] == initiative["prefix"]
 
 
-async def test_code_must_follow_the_scope_prefix_and_format(client, initiative):
-    scope_id = initiative["scope"]["id"]
-    url = f"{BASE}/scopes/{scope_id}/requirements"
+async def test_code_must_follow_the_standard_format_and_kind(client, initiative):
+    url = f"{BASE}/test-objects/{initiative['test_object']['id']}/requirements"
     base = {"kind": "brd", "title": "t", "importance": "must"}
-    wrong_prefix = await client.post(url, json={**base, "code": "OTHER-9_BRD_01"})
-    assert wrong_prefix.status_code == 422
-    assert initiative["prefix"] in wrong_prefix.json()["detail"]["message"]
     bad_format = await client.post(url, json={**base, "code": f"{initiative['prefix']}_BRD_1"})
     assert bad_format.status_code == 422
     wrong_kind = await client.post(url, json={**base, "code": f"{initiative['prefix']}_SRS_01"})
     assert wrong_kind.status_code == 422
+    no_initiative = await client.post(url, json={**base, "code": "BRD_01"})
+    assert no_initiative.status_code == 422
+
+
+async def test_two_initiatives_coexist_in_one_test_object(client, initiative):
+    url = f"{BASE}/test-objects/{initiative['test_object']['id']}/requirements"
+    other = "Z" + uuid.uuid4().hex[:6].upper() + "-2"
+    assert (await _create(client, initiative)).status_code == 201
+    body = {"kind": "brd", "code": f"{other}_BRD_01", "title": "Other", "importance": "must"}
+    assert (await client.post(url, json=body)).status_code == 201
+    initiatives = {r["initiative"] for r in (await client.get(url)).json()}
+    assert initiatives == {initiative["prefix"], other}
+
+
+async def test_scope_requirements_come_from_its_test_object(client, initiative):
+    created = (await _create(client, initiative)).json()
+    listed = await client.get(f"{BASE}/scopes/{initiative['scope']['id']}/requirements")
+    assert [r["id"] for r in listed.json()] == [created["id"]]
+
+
+async def test_scope_without_test_object_has_no_requirements(client, scope):
+    resp = await client.get(f"{BASE}/scopes/{scope['id']}/requirements")
+    assert resp.status_code == 200
+    assert resp.json() == []
 
 
 async def test_duplicate_code_in_another_case_is_a_conflict(client, initiative):
     assert (await _create(client, initiative)).status_code == 201
     dup = await client.post(
-        f"{BASE}/scopes/{initiative['scope']['id']}/requirements",
+        f"{BASE}/test-objects/{initiative['test_object']['id']}/requirements",
         json={
             "kind": "brd",
             "code": f"{initiative['prefix'].lower()}_brd_01",
@@ -73,14 +87,6 @@ async def test_duplicate_code_in_another_case_is_a_conflict(client, initiative):
         },
     )
     assert dup.status_code == 409
-
-
-async def test_scope_without_prefix_cannot_create_requirements(client, scope):
-    resp = await client.post(
-        f"{BASE}/scopes/{scope['id']}/requirements",
-        json={"kind": "brd", "code": "X-1_BRD_01", "title": "t", "importance": "must"},
-    )
-    assert resp.status_code == 409
 
 
 async def test_edit_a_manual_requirement(client, initiative):
@@ -115,7 +121,8 @@ async def test_nonstandard_document_code_can_be_assigned(client, initiative):
     await _make_document_origin(
         created["id"], code="REQ-17", doc_ref="REQ-17", doc_state=TlRequirementDocState.IN_SYNC
     )
-    listed = (await client.get(f"{BASE}/scopes/{initiative['scope']['id']}/requirements")).json()
+    url = f"{BASE}/test-objects/{initiative['test_object']['id']}/requirements"
+    listed = (await client.get(url)).json()
     assert listed[0]["nonstandard_code"] is True
     new_code = f"{initiative['prefix']}_SRS_07"
     resp = await client.patch(f"{BASE}/requirements/{created['id']}", json={"code": new_code})
@@ -133,7 +140,7 @@ async def test_link_an_srs_to_a_brd_and_read_both_directions(client, initiative)
     listed = {
         r["id"]: r
         for r in (
-            await client.get(f"{BASE}/scopes/{initiative['scope']['id']}/requirements")
+            await client.get(f"{BASE}/test-objects/{initiative['test_object']['id']}/requirements")
         ).json()
     }
     assert listed[brd["id"]]["srs_ids"] == [srs["id"]]
@@ -141,7 +148,7 @@ async def test_link_an_srs_to_a_brd_and_read_both_directions(client, initiative)
     assert cleared.json()["brd_ids"] == []
 
 
-async def test_links_must_join_an_srs_to_brds_of_the_same_scope(client, initiative, scope):
+async def test_links_must_join_an_srs_to_brds_of_the_same_test_object(client, initiative, scope):
     brd = (await _create(client, initiative, "brd", 1)).json()
     other_brd = (await _create(client, initiative, "brd", 2)).json()
     # a BRD cannot be the source of a link

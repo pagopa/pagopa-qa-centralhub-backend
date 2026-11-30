@@ -20,6 +20,7 @@ from app.models.test_lifecycle import (
     TlRequirementOrigin,
     TlRequirementSync,
     TlScope,
+    TlTestObject,
 )
 from tests._db import TestSession
 
@@ -33,12 +34,13 @@ async def db() -> AsyncIterator[AsyncSession]:
         await session.rollback()
     async with TestSession() as session:
         await session.execute(delete(TlScope).where(TlScope.code.like(f"{prefix}%")))
+        await session.execute(delete(TlTestObject).where(TlTestObject.name.like(f"{prefix}%")))
         await session.commit()
 
 
-def _req(scope_id, code: str, kind=TlRequirementKind.BRD, **extra) -> TlRequirement:
+def _req(test_object_id, code: str, kind=TlRequirementKind.BRD, **extra) -> TlRequirement:
     return TlRequirement(
-        scope_id=scope_id,
+        test_object_id=test_object_id,
         kind=kind,
         code=code,
         title=extra.pop("title", "Title"),
@@ -51,16 +53,12 @@ def _req(scope_id, code: str, kind=TlRequirementKind.BRD, **extra) -> TlRequirem
 
 async def test_requirement_roundtrip_and_code_uniqueness(db: AsyncSession) -> None:
     prefix = db.info["prefix"]
-    scope = TlScope(
-        code=f"{prefix}a",
-        name="Test scope",
-        requirement_prefix=f"{prefix}-1",
-        reference_env="PROD",
-    )
+    scope = TlTestObject(name=f"{prefix}-object", reference_env="PROD")
     db.add(scope)
     await db.flush()
     document = TlRequirementDocument(
-        scope_id=scope.id,
+        test_object_id=scope.id,
+        initiative=f"{prefix}-1",
         kind=TlDocumentKind.BRD,
         url="https://example.test/wiki/pages/1/BRD",
         confluence_page_id="1",
@@ -82,7 +80,7 @@ async def test_requirement_roundtrip_and_code_uniqueness(db: AsyncSession) -> No
     db.add(TlRequirementLink(srs_id=srs.id, brd_id=brd.id))
     db.add(
         TlRequirementSync(
-            scope_id=scope.id, document_id=document.id, actor="a@example.test", diff={}
+            test_object_id=scope.id, document_id=document.id, actor="a@example.test", diff={}
         )
     )
     scope_id, brd_id, srs_id = scope.id, brd.id, srs.id
@@ -95,7 +93,7 @@ async def test_requirement_roundtrip_and_code_uniqueness(db: AsyncSession) -> No
     assert stored.testable is True
     assert stored.review_needed is False
     assert stored.doc_state == TlRequirementDocState.IN_SYNC
-    assert (await db.get(TlScope, scope_id)).requirement_prefix == f"{prefix}-1"
+    assert (await db.get(TlTestObject, scope_id)).reference_env == "PROD"
 
     # the code is unique case-insensitively across the whole table
     db.add(_req(scope_id, f"{prefix}-1_brd_01"))
@@ -109,13 +107,13 @@ async def test_requirement_roundtrip_and_code_uniqueness(db: AsyncSession) -> No
         await db.flush()
     await db.rollback()
 
-    # deleting the scope removes documents, requirements, links and syncs
-    await db.execute(delete(TlScope).where(TlScope.id == scope_id))
+    # deleting the test object removes documents, requirements, links and syncs
+    await db.execute(delete(TlTestObject).where(TlTestObject.id == scope_id))
     await db.commit()
     for model in (TlRequirementDocument, TlRequirement, TlRequirementSync):
         count = (
             await db.execute(
-                select(func.count()).select_from(model).where(model.scope_id == scope_id)
+                select(func.count()).select_from(model).where(model.test_object_id == scope_id)
             )
         ).scalar_one()
         assert count == 0
@@ -127,21 +125,3 @@ async def test_requirement_roundtrip_and_code_uniqueness(db: AsyncSession) -> No
         )
     ).scalar_one()
     assert left == 0
-
-
-async def test_scope_prefix_is_unique_case_insensitively(db: AsyncSession) -> None:
-    prefix = db.info["prefix"]
-    db.add(TlScope(code=f"{prefix}a", name="A", requirement_prefix=f"{prefix}-9"))
-    await db.flush()
-    db.add(TlScope(code=f"{prefix}b", name="B", requirement_prefix=f"{prefix.lower()}-9"))
-    with pytest.raises(IntegrityError):
-        await db.flush()
-    await db.rollback()
-
-
-async def test_reference_env_is_checked(db: AsyncSession) -> None:
-    prefix = db.info["prefix"]
-    db.add(TlScope(code=f"{prefix}c", name="C", reference_env="STAGE"))
-    with pytest.raises(IntegrityError):
-        await db.flush()
-    await db.rollback()
