@@ -46,6 +46,7 @@ from app.services.test_lifecycle.gherkin import (
     scenario_tag,
     validate_steps,
 )
+from app.services.test_lifecycle.repo_path import PathInUseError, PathLockedError, path_in_use
 from app.services.test_lifecycle.scopes import ScopeNotFoundError
 from app.services.test_lifecycle.tags import DEFAULT_STATUS, default_test_type
 
@@ -228,17 +229,30 @@ async def _compact_positions(db: AsyncSession, revision_id: uuid.UUID) -> None:
 # ── feature ───────────────────────────────────────────────────────────────────
 
 async def create_feature(db: AsyncSession, data: TlFeatureCreate) -> uuid.UUID:
-    # Epic QA dell'ambito: stato letto da Jira prima della transazione, per il dettaglio
+    epic_entries = await scope_epic_entries(db, data.scope_id)
+    feature, _rev, _scope, _actor = await insert_feature(db, data, epic_entries)
+    await db.commit()
+    return feature.id
+
+
+async def scope_epic_entries(db: AsyncSession, scope_id: uuid.UUID) -> dict[str, Any]:
+    """Jira state of the scope's QA Epic, read before any transaction (for the detail)."""
     scope_epic = (
-        await db.execute(select(TlScope.jira_qa_epic_key).where(TlScope.id == data.scope_id))
+        await db.execute(select(TlScope.jira_qa_epic_key).where(TlScope.id == scope_id))
     ).scalar_one_or_none()
     await db.rollback()
-    epic_entries: dict[str, Any] = {}
-    if scope_epic:
-        try:
-            epic_entries = await jira_tasks.verify_keys({"epic": scope_epic}, epics={"epic"})
-        except (jira_tasks.JiraIssueNotFound, jira_tasks.JiraNotAnEpic):
-            epic_entries = {}  # l'ambito resta con la sua Epic: la feature nasce comunque
+    if not scope_epic:
+        return {}
+    try:
+        return await jira_tasks.verify_keys({"epic": scope_epic}, epics={"epic"})
+    except (jira_tasks.JiraIssueNotFound, jira_tasks.JiraNotAnEpic):
+        return {}  # l'ambito resta con la sua Epic: la feature nasce comunque
+
+
+async def insert_feature(
+    db: AsyncSession, data: TlFeatureCreate, epic_entries: dict[str, Any]
+) -> tuple[TlFeature, TlFeatureRevision, TlScope, User]:
+    """Feature + draft revision 1 with `tl.feature.created`, flushed and not committed."""
     actor = await resolve_actor(db, data.actor_email)
     await _ensure_users(db, [data.design_owner_id])
     scope = (
@@ -286,8 +300,7 @@ async def create_feature(db: AsyncSession, data: TlFeatureCreate) -> uuid.UUID:
         db, feature.id, "tl.feature.created", actor,
         {"code": feature.code, "title": data.title},
     )
-    await db.commit()
-    return feature.id
+    return feature, revision, scope, actor
 
 
 JIRA_KEY_FIELDS = ("jira_design_key", "jira_impl_key", "jira_qa_epic_key")
@@ -324,7 +337,7 @@ async def set_current_keys(db: AsyncSession, feature: TlFeature, **keys: str | N
 
 
 # Campi che sono guardie del submit: modificabili solo con la revisione di lavoro in bozza.
-_DRAFT_ONLY_FIELDS = ("design_owner_id", "jira_design_key", "test_type")
+_DRAFT_ONLY_FIELDS = ("design_owner_id", "jira_design_key", "test_type", "target_path")
 # Il reviewer può essere riassegnato anche durante la review (R17).
 _REVIEWER_STATUSES = (TlRevisionStatus.DRAFT, TlRevisionStatus.IN_REVIEW)
 
@@ -353,6 +366,13 @@ async def update_feature(
         ).scalar_one_or_none()
     if any(k in changes for k in _DRAFT_ONLY_FIELDS) and working_status != TlRevisionStatus.DRAFT:
         raise RevisionLockedError(working_status or TlRevisionStatus.APPROVED)
+    if "target_path" in changes:
+        if feature.git_path is not None:
+            raise PathLockedError(feature.code)
+        if changes["target_path"] is not None:
+            other = await path_in_use(db, changes["target_path"], feature.id)
+            if other is not None:
+                raise PathInUseError(other)
     if "reviewer_id" in changes:
         if working_status not in _REVIEWER_STATUSES:
             raise RevisionLockedError(working_status or TlRevisionStatus.APPROVED)
@@ -399,6 +419,7 @@ async def get_feature_detail(
 ) -> TlFeatureDetail:
     # import locale: workflow importa features (helper di lock/serializzazione)
     from app.services.test_lifecycle import workflow
+    from app.services.test_lifecycle.git_publish import revision_file_path
 
     row = (
         await db.execute(
@@ -419,13 +440,13 @@ async def get_feature_detail(
         )
     ).scalar_one()
     working = published = None
-    working_rev = None
+    working_rev = published_rev = None
     if feature.working_revision_id:
         working_rev = await db.get(TlFeatureRevision, feature.working_revision_id)
         working = await _revision_out(db, working_rev) if working_rev else None
     if feature.published_revision_id:
-        rev = await db.get(TlFeatureRevision, feature.published_revision_id)
-        published = await _revision_out(db, rev) if rev else None
+        published_rev = await db.get(TlFeatureRevision, feature.published_revision_id)
+        published = await _revision_out(db, published_rev) if published_rev else None
     actor: User | None = None
     if actor_email:
         try:
@@ -441,6 +462,7 @@ async def get_feature_detail(
             db, feature.id, working_rev.id, feature.jira_design_key
         )
     )
+    file_rev = working_rev or published_rev
     return TlFeatureDetail(
         id=feature.id,
         code=feature.code,
@@ -468,6 +490,8 @@ async def get_feature_detail(
             feature, working_rev, actor, working, scope, design_reused
         ),
         git_path=feature.git_path,
+        target_path=feature.target_path,
+        file_path=revision_file_path(scope, feature, file_rev) if file_rev is not None else None,
         open_issues=open_issues,
         jira=jira_tasks.jira_links(feature, scope, product_key),
         jira_history=jira_tasks.jira_history(

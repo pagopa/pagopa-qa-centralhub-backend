@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import uuid
 from dataclasses import asdict
-from typing import Literal
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, HTTPException, Query, status
 from sqlalchemy import case, select
@@ -32,6 +32,7 @@ from app.schemas.test_lifecycle import (
     TlDeleteResult,
     TlFeatureCreate,
     TlFeatureDetail,
+    TlFeatureImportCreate,
     TlFeatureListItem,
     TlFeatureNrt,
     TlFeatureUpdate,
@@ -42,6 +43,8 @@ from app.schemas.test_lifecycle import (
     TlHistoryItem,
     TlImportGitRequest,
     TlImportGitResult,
+    TlImportPreview,
+    TlImportPreviewRequest,
     TlIssueActor,
     TlIssueOut,
     TlIssueUpdate,
@@ -50,6 +53,7 @@ from app.schemas.test_lifecycle import (
     TlMoveRequest,
     TlMoveResult,
     TlNrtRunLink,
+    TlPathCheck,
     TlPreviewOut,
     TlPrRequest,
     TlRebaseApply,
@@ -72,6 +76,7 @@ from app.schemas.test_lifecycle import (
 from app.services.test_lifecycle import adopt as adopt_svc
 from app.services.test_lifecycle import branch_sync as branch_sync_svc
 from app.services.test_lifecycle import deletion as deletion_svc
+from app.services.test_lifecycle import feature_import as feature_import_svc
 from app.services.test_lifecycle import features as features_svc
 from app.services.test_lifecycle import git_client as git_client_mod
 from app.services.test_lifecycle import git_import_file, migration_align
@@ -84,6 +89,7 @@ from app.services.test_lifecycle import jira_tasks as jira_tasks_svc
 from app.services.test_lifecycle import nrt as nrt_svc
 from app.services.test_lifecycle import rebase as rebase_svc
 from app.services.test_lifecycle import rekey as rekey_svc
+from app.services.test_lifecycle import repo_path as repo_path_svc
 from app.services.test_lifecycle import restore_header as restore_svc
 from app.services.test_lifecycle import reviews as reviews_svc
 from app.services.test_lifecycle import scopes as scopes_svc
@@ -232,6 +238,31 @@ def _translate(exc: Exception) -> HTTPException:
     if isinstance(exc, restore_svc.RestoreNotApplicable):
         return HTTPException(
             status_code=409, detail={"code": "restore_not_applicable", "message": exc.message}
+        )
+    if isinstance(exc, feature_import_svc.ImportAlreadyInHub):
+        return HTTPException(
+            status_code=409,
+            detail={
+                "code": "import_already_in_hub",
+                "message": f"Questo file è già la feature {exc.code}",
+                "feature_id": str(exc.feature_id),
+            },
+        )
+    if isinstance(exc, repo_path_svc.PathLockedError):
+        return HTTPException(
+            status_code=409,
+            detail={
+                "code": "path_locked",
+                "message": "La feature è pubblicata: il percorso del file non può cambiare",
+            },
+        )
+    if isinstance(exc, repo_path_svc.PathInUseError):
+        return HTTPException(
+            status_code=409,
+            detail={
+                "code": "path_in_use",
+                "message": f"Percorso già usato dalla feature {exc.code}",
+            },
         )
     if isinstance(exc, git_import_file.ImportUrlInvalid):
         return HTTPException(
@@ -566,6 +597,26 @@ async def create_feature(body: TlFeatureCreate, db: DbDep) -> TlFeatureDetail:
         raise _translate(exc) from exc
 
 
+@router.post("/features/import-preview", response_model=TlImportPreview)
+async def feature_import_preview(body: TlImportPreviewRequest, db: DbDep) -> TlImportPreview:
+    """What creating a feature from this file would import. Writes nothing."""
+    try:
+        return await feature_import_svc.preview_import(db, body, git_client_mod.get_git_client)
+    except Exception as exc:
+        raise _translate(exc) from exc
+
+
+@router.post(
+    "/features/import", response_model=TlImportGitResult, status_code=status.HTTP_201_CREATED
+)
+async def create_feature_from_file(body: TlFeatureImportCreate, db: DbDep) -> TlImportGitResult:
+    """Creates a feature with its draft filled from a feature file (uploaded or on Git)."""
+    try:
+        return await feature_import_svc.create_from_file(db, body, git_client_mod.get_git_client)
+    except Exception as exc:
+        raise _translate(exc) from exc
+
+
 @router.get("/features/{feature_id}/delete-preview", response_model=TlDeletePreview)
 async def feature_delete_preview(feature_id: uuid.UUID, db: DbDep) -> TlDeletePreview:
     try:
@@ -607,6 +658,33 @@ async def import_git(
         )
     except Exception as exc:
         raise _translate(exc) from exc
+
+
+@router.get("/features/{feature_id}/path-check", response_model=TlPathCheck)
+async def feature_path_check(
+    feature_id: uuid.UUID, path: Annotated[str, Query(max_length=500)], db: DbDep
+) -> TlPathCheck:
+    """Whether a file already exists at `path` on the base branch (a warning, never a block)."""
+    try:
+        detail = await features_svc.get_feature_detail(db, feature_id)  # 404 when unknown
+        clean = repo_path_svc.validate_repo_path(path)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=422, detail={"code": "path_invalid", "message": str(exc)}
+        ) from exc
+    except Exception as exc:
+        raise _translate(exc) from exc
+    source = detail.import_source or {}
+    if clean == detail.git_path or (
+        source.get("branch") == settings.tl_base_branch and source.get("path") == clean
+    ):
+        return TlPathCheck(exists_on_base=False)  # that file is this feature's own
+    try:
+        client = git_client_mod.get_git_client()
+        found = await client.get_file(clean, settings.tl_base_branch)
+    except (git_client_mod.TlGitNotConfigured, git_client_mod.TlGitError):
+        return TlPathCheck(exists_on_base=False)
+    return TlPathCheck(exists_on_base=found is not None)
 
 
 @router.get("/category-tags", response_model=list[str])

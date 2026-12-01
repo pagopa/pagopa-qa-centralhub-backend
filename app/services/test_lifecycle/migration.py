@@ -957,6 +957,7 @@ async def _create_feature(
             default_branch_name(feature.code, 1) if parsed is not None and not published else None
         ),
         work_file_sha=w.blob_sha if parsed is not None and not published else None,
+        work_path=w.file_path if parsed is not None and not published else None,
         title=(eff.get("title") or (parsed.title if parsed else "") or feature.code)[:255],
         description=prop.get("description") or (parsed.description if parsed else None),
         background_steps=(parsed.background_steps if parsed else None)

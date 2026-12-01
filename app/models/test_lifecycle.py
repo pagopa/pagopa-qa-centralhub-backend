@@ -361,6 +361,8 @@ class TlFeature(Base):
         Integer, nullable=False, default=1, server_default="1"
     )
     git_path: Mapped[str | None] = mapped_column(String(500))
+    # repository path chosen before publication (wins over the imported and generated ones)
+    target_path: Mapped[str | None] = mapped_column(String(500))
     git_blob_sha: Mapped[str | None] = mapped_column(String(64))
     created_by: Mapped[str] = mapped_column(String(255), nullable=False)
     created_at: Mapped[datetime] = _created_at()
@@ -419,6 +421,8 @@ class TlFeatureRevision(Base):
     work_branch: Mapped[str | None] = mapped_column(String(255))
     work_file_sha: Mapped[str | None] = mapped_column(String(64))  # repository side of the sync
     work_hub_sha: Mapped[str | None] = mapped_column(String(64))  # hub side: blob of the render
+    # where the feature file was on the working branch at the last sync (a new path moves it)
+    work_path: Mapped[str | None] = mapped_column(String(500))
     merged_commit_sha: Mapped[str | None] = mapped_column(String(64))
     base_stale: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=text("false")

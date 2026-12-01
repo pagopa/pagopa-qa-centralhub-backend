@@ -15,6 +15,7 @@ from __future__ import annotations
 import logging
 import uuid
 from dataclasses import dataclass
+from typing import Any
 from urllib.parse import quote
 
 from sqlalchemy import or_, select
@@ -64,7 +65,7 @@ class NoGitClient:
     async def _refuse(self, *args: object, **kwargs: object) -> None:
         raise TlGitNotConfigured
 
-    branch_exists = head_sha = get_file = put_file = create_branch = _refuse
+    branch_exists = head_sha = get_file = put_file = delete_file = create_branch = _refuse
 
 
 @dataclass
@@ -86,6 +87,7 @@ class _Snapshot:
     hub_sha: str
     saved_hub_sha: str | None
     saved_repo_sha: str | None
+    saved_path: str | None
     message: str
     status: TlRevisionStatus
     number: int
@@ -118,10 +120,31 @@ async def _snapshot(db: AsyncSession, feature_id: uuid.UUID, revision_id: uuid.U
         hub_sha=blob_sha(text),
         saved_hub_sha=rev.work_hub_sha,
         saved_repo_sha=rev.work_file_sha,
+        saved_path=rev.work_path,
         message=commit_message(scope, feature, rev),
         status=rev.status,
         number=rev.number,
     )
+
+
+async def _remove_old_file(
+    client: Any, snap: _Snapshot, branch: str, *, overwrite: bool
+) -> str | None:
+    """Deletes the file left at the previous path when the feature's path changed.
+
+    Returns the old path when a file was deleted. A file there that changed since the last sync
+    raises `RepoChangedError` unless `overwrite`: it may hold someone's edit.
+    """
+    old_path = snap.saved_path
+    if not old_path or old_path == snap.path:
+        return None
+    old = await client.get_file(old_path, branch)
+    if old is None:
+        return None
+    if snap.saved_repo_sha is not None and old.blob_sha != snap.saved_repo_sha and not overwrite:
+        raise RepoChangedError(branch)
+    await client.delete_file(old_path, branch, snap.message, old.blob_sha)
+    return old_path
 
 
 async def ensure_branch(client, branch: str, base_branch: str) -> bool:
@@ -192,13 +215,16 @@ async def push(
         existing = await client.get_file(snap.path, branch)
         same = existing is not None and normalize_text(existing.text) == normalize_text(snap.text)
         repo_sha_after = existing.blob_sha if existing is not None else None
-        wrote = False
         if not same:
             repo_changed = existing is not None and (
                 snap.saved_repo_sha is None or existing.blob_sha != snap.saved_repo_sha
             )
             if repo_changed and not overwrite:
                 raise RepoChangedError(branch)
+        # only after every conflict check: a refused push leaves the branch as it was
+        moved_from = await _remove_old_file(client, snap, branch, overwrite=overwrite)
+        wrote = moved_from is not None
+        if not same:
             await client.put_file(
                 snap.path,
                 snap.text,
@@ -217,19 +243,17 @@ async def push(
         # push): its shas are always recorded, or the next check would see a change nobody made.
         rev.work_file_sha = repo_sha_after
         rev.work_hub_sha = snap.hub_sha
+        rev.work_path = snap.path
         if wrote:
-            history.record_event(
-                db,
-                feature.id,
-                "tl.git.pushed",
-                actor,
-                {
-                    "revision_id": str(rev.id),
-                    "revision_number": rev.number,
-                    "branch": branch,
-                    "path": snap.path,
-                },
-            )
+            details = {
+                "revision_id": str(rev.id),
+                "revision_number": rev.number,
+                "branch": branch,
+                "path": snap.path,
+            }
+            if moved_from is not None:
+                details["moved_from"] = moved_from
+            history.record_event(db, feature.id, "tl.git.pushed", actor, details)
         await db.commit()
     return BranchSync(branch, "in_sync", False, False, compare_url(branch))
 
@@ -293,6 +317,7 @@ async def pull(
         accepted, _ = await history.build_render(db, feature, rev)
         rev.work_file_sha = file.blob_sha
         rev.work_hub_sha = blob_sha(render_feature_file(accepted))
+        rev.work_path = snap.path
         history.record_event(
             db,
             feature.id,
