@@ -18,6 +18,7 @@ from app.models.test_lifecycle import (
     TlRevisionStatus,
     TlScenarioKind,
 )
+from app.services.test_lifecycle.repo_path import validate_repo_path
 
 SCOPE_CODE_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9]{1,19}$")
 
@@ -345,9 +346,15 @@ class TlFeatureUpdate(BaseModel):
     jira_qa_epic_key: str | None = None
     test_type: TestType | None = None
     migration_note: str | None = Field(default=None, max_length=20000)
+    target_path: str | None = None
     actor_email: str
 
     _validate_epic = field_validator("jira_qa_epic_key")(_check_epic_key)
+
+    @field_validator("target_path")
+    @classmethod
+    def _v_target_path(cls, value: str | None) -> str | None:
+        return None if value is None else validate_repo_path(value)
 
     @field_validator("jira_design_key")
     @classmethod
@@ -566,6 +573,8 @@ class TlFeatureDetail(BaseModel):
     published_revision: TlRevisionOut | None = None
     transitions: list[TlTransitionOut] = []
     git_path: str | None = None
+    target_path: str | None = None
+    file_path: str | None = None
     open_issues: int = 0
     jira: list[TlJiraLink] = []
     jira_history: list[TlJiraHistoryRow] = []
@@ -965,6 +974,62 @@ class TlImportGitRequest(BaseModel):
     actor_email: str
     lock_version: int
     url: str = Field(max_length=2000)
+
+
+UPLOAD_MAX_CHARS = 1_048_576
+
+
+class TlImportFileSource(BaseModel):
+    """Where a feature file comes from: uploaded by the browser or a GitHub blob link."""
+
+    source: Literal["upload", "git"]
+    filename: str | None = Field(default=None, max_length=255)
+    content: str | None = Field(default=None, max_length=UPLOAD_MAX_CHARS)
+    url: str | None = Field(default=None, max_length=2000)
+
+    @model_validator(mode="after")
+    def _v_source(self) -> TlImportFileSource:
+        if self.source == "upload":
+            if not self.content:
+                raise ValueError("Manca il contenuto del file")
+            if not (self.filename or "").lower().endswith(".feature"):
+                raise ValueError("Serve un file .feature")
+        elif not (self.url or "").strip():
+            raise ValueError("Manca il link al file su GitHub")
+        return self
+
+
+class TlImportPreviewRequest(TlImportFileSource):
+    scope_id: uuid.UUID
+    actor_email: str
+
+
+class TlExistingFeatureRef(BaseModel):
+    id: uuid.UUID
+    code: str
+
+
+class TlImportPreview(BaseModel):
+    title: str
+    test_type: str | None = None
+    scenarios: list[str] = []
+    ignored_tags: list[str] = []
+    has_header: bool = False
+    source_path: str | None = None
+    existing_feature: TlExistingFeatureRef | None = None
+
+
+class TlFeatureImportCreate(TlFeatureCreate, TlImportFileSource):
+    target_path: str | None = None
+
+    @field_validator("target_path")
+    @classmethod
+    def _v_target_path(cls, value: str | None) -> str | None:
+        return None if value is None or not value.strip() else validate_repo_path(value)
+
+
+class TlPathCheck(BaseModel):
+    exists_on_base: bool
 
 
 class TlImportGitResult(BaseModel):

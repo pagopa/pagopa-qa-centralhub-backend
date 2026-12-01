@@ -63,9 +63,14 @@ def feature_path(scope: TlScope, feature: TlFeature, title: str) -> str:
 
 
 def revision_file_path(scope: TlScope, feature: TlFeature, revision: TlFeatureRevision) -> str:
-    """Where the feature file lives: its published path, the imported one, or a generated one."""
+    """Where the feature file lives: published, chosen, imported or generated path, in order."""
     imported = (feature.import_source or {}).get("path")
-    return feature.git_path or imported or feature_path(scope, feature, revision.title)
+    return (
+        feature.git_path
+        or feature.target_path
+        or imported
+        or feature_path(scope, feature, revision.title)
+    )
 
 
 def branch_name(feature: TlFeature, revision: TlFeatureRevision) -> str:
@@ -240,9 +245,14 @@ async def publish_revision(
             # file is written, and not over an edit a developer made since the last sync (the
             # merge import records it as a `git` revision, like any edit after approval).
             existing = await client.get_file(path, branch)
+            # A branch created just now is the base branch: the file there (one the person chose
+            # to replace with this path) holds nobody's work on this revision yet.
             if existing is None or (
                 existing.text != text_
-                and (saved_file_sha is not None and existing.blob_sha == saved_file_sha)
+                and (
+                    not branch_existed
+                    or (saved_file_sha is not None and existing.blob_sha == saved_file_sha)
+                )
             ):
                 await client.put_file(
                     path, text_, branch, message_, existing.blob_sha if existing else None
@@ -270,6 +280,7 @@ async def publish_revision(
         if new_saved_sha is not None:
             rev.work_file_sha = new_saved_sha
             rev.work_hub_sha = hub_sha
+            rev.work_path = path
         rev.pr_state = "open"
         rev.pr_error = None
         if not (branch_existed and known_base_sha):
