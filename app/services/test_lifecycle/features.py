@@ -24,6 +24,7 @@ from app.schemas.test_lifecycle import (
     TlFeatureDetail,
     TlFeatureListItem,
     TlFeatureUpdate,
+    TlFreeNumbers,
     TlLineError,
     TlRevisionOut,
     TlRevisionUpdate,
@@ -77,6 +78,14 @@ class InvalidAssignmentError(Exception):
 
 class StaleLockError(Exception):
     pass
+
+
+class NumberNotFreeError(Exception):
+    """The number chosen for a new feature or scenario is neither a free gap nor the next one."""
+
+    def __init__(self, number: int) -> None:
+        super().__init__(f"number {number} not free")
+        self.number = number
 
 
 class RevisionLockedError(Exception):
@@ -264,15 +273,8 @@ async def insert_feature(
     ).scalar_one_or_none()
     if scope is None:
         raise ScopeNotFoundError(str(data.scope_id))
-    number = scope.next_feature_number
-    # a code can be taken by a feature that kept it when it was moved here from another scope
-    while (
-        await db.execute(
-            select(TlFeature.id).where(TlFeature.code == feature_code(scope.code, number)).limit(1)
-        )
-    ).first() is not None or await number_held_by_aliases(db, scope.code, number):
-        number += 1
-    scope.next_feature_number = number + 1
+    number = await _pick_feature_number(db, scope, data.number)
+    scope.next_feature_number = max(scope.next_feature_number, number + 1)
     feature = TlFeature(
         scope_id=scope.id,
         number=number,
@@ -300,6 +302,149 @@ async def insert_feature(
         {"code": feature.code, "title": data.title},
     )
     return feature, revision, scope, actor
+
+
+# ── free numbers ──────────────────────────────────────────────────────────────
+# A feature deleted before reaching Git, or a scenario removed from the only draft it lived in,
+# leaves a gap. The person creating the next one chooses whether to fill a gap or go on in
+# sequence; a number that ever reached Git, history or the NRT results is never free.
+
+
+async def _feature_number_taken(db: AsyncSession, scope: TlScope, number: int) -> bool:
+    used_here = (
+        await db.execute(
+            select(TlFeature.id)
+            .where(TlFeature.scope_id == scope.id, TlFeature.number == number)
+            .limit(1)
+        )
+    ).first()
+    if used_here is not None:
+        return True
+    # a code can be taken by a feature that kept it when it was moved here from another scope
+    code_taken = (
+        await db.execute(
+            select(TlFeature.id).where(TlFeature.code == feature_code(scope.code, number)).limit(1)
+        )
+    ).first()
+    return code_taken is not None or await number_held_by_aliases(db, scope.code, number)
+
+
+async def _next_feature_number(db: AsyncSession, scope: TlScope) -> int:
+    number = scope.next_feature_number
+    while await _feature_number_taken(db, scope, number):
+        number += 1
+    return number
+
+
+async def _free_feature_gaps(db: AsyncSession, scope: TlScope) -> list[int]:
+    candidates = range(1, scope.next_feature_number)
+    if not candidates:
+        return []
+    used_here = set(
+        (await db.execute(select(TlFeature.number).where(TlFeature.scope_id == scope.id))).scalars()
+    )
+    codes = {feature_code(scope.code, n): n for n in candidates if n not in used_here}
+    if not codes:
+        return []
+    taken_codes = set(
+        (await db.execute(select(TlFeature.code).where(TlFeature.code.in_(list(codes))))).scalars()
+    )
+    prefix = f"{scope.code.upper()}_"
+    aliases = [
+        a.upper()
+        for a in (
+            await db.execute(
+                select(TlScenarioAlias.alias).where(
+                    func.upper(TlScenarioAlias.alias).startswith(prefix, autoescape=True)
+                )
+            )
+        ).scalars()
+    ]
+    free = []
+    for code, n in codes.items():
+        if code in taken_codes:
+            continue
+        held = f"{prefix}{n:03d}_"
+        if any(a.startswith(held) for a in aliases):
+            continue
+        free.append(n)
+    return sorted(free)
+
+
+async def free_feature_numbers(db: AsyncSession, scope_id: uuid.UUID) -> TlFreeNumbers:
+    scope = await db.get(TlScope, scope_id)
+    if scope is None:
+        raise ScopeNotFoundError(str(scope_id))
+    return TlFreeNumbers(
+        free=await _free_feature_gaps(db, scope), next=await _next_feature_number(db, scope)
+    )
+
+
+async def _pick_feature_number(db: AsyncSession, scope: TlScope, wanted: int | None) -> int:
+    """The number of a new feature of `scope` (locked): the next one, or a free one chosen."""
+    following = await _next_feature_number(db, scope)
+    if wanted is None or wanted == following:
+        return following
+    if wanted < scope.next_feature_number and not await _feature_number_taken(db, scope, wanted):
+        return wanted
+    raise NumberNotFreeError(wanted)
+
+
+async def _free_scenario_gaps(
+    db: AsyncSession, feature: TlFeature, scope_code: str
+) -> tuple[list[int], dict[int, TlScenario]]:
+    """Free scenario numbers of `feature` and the unused identities holding some of them.
+
+    An identity with no content in any revision and no alias is unused (it lived only in a
+    draft); a number below `next_scenario_number` with no identity at all is free too, unless
+    an alias already uses its tag.
+    """
+    identities = list(
+        (await db.execute(select(TlScenario).where(TlScenario.feature_id == feature.id))).scalars()
+    )
+    in_use = set(
+        (
+            await db.execute(
+                select(TlScenario.id).where(
+                    TlScenario.feature_id == feature.id,
+                    or_(
+                        exists().where(TlScenarioContent.scenario_id == TlScenario.id),
+                        exists().where(TlScenarioAlias.scenario_id == TlScenario.id),
+                    ),
+                )
+            )
+        ).scalars()
+    )
+    unused = {s.number: s for s in identities if s.id not in in_use}
+    numbered = {s.number for s in identities}
+    prefix = f"{scope_code.upper()}_{feature.number:03d}_"
+    aliases = {
+        a.upper().lstrip("@")
+        for a in (
+            await db.execute(
+                select(TlScenarioAlias.alias).where(
+                    func.upper(TlScenarioAlias.alias).startswith(prefix, autoescape=True)
+                )
+            )
+        ).scalars()
+    }
+    free = set(unused)
+    for n in range(1, feature.next_scenario_number):
+        tag = scenario_tag(scope_code, feature.number, n).lstrip("@")
+        if n not in numbered and tag not in aliases:
+            free.add(n)
+    return sorted(free), unused
+
+
+async def free_scenario_numbers(db: AsyncSession, feature_id: uuid.UUID) -> TlFreeNumbers:
+    feature = await db.get(TlFeature, feature_id)
+    if feature is None:
+        raise FeatureNotFoundError(str(feature_id))
+    scope_code = (
+        await db.execute(select(TlScope.code).where(TlScope.id == feature.scope_id))
+    ).scalar_one()
+    free, _ = await _free_scenario_gaps(db, feature, scope_code)
+    return TlFreeNumbers(free=free, next=feature.next_scenario_number)
 
 
 JIRA_KEY_FIELDS = ("jira_design_key", "jira_impl_key", "jira_qa_epic_key")
@@ -637,31 +782,9 @@ async def add_scenario(
     scope_code = (
         await db.execute(select(TlScope.code).where(TlScope.id == feature.scope_id))
     ).scalar_one()
-    # The number of a scenario removed from the only revision it ever lived in is free again: its
-    # identity has no content anywhere (and no alias), so nothing refers to it. One that appears
-    # in any revision, published or not, keeps its number consumed: history, NRT results and Git
-    # are keyed on it.
-    scenario = (
-        await db.execute(
-            select(TlScenario)
-            .where(
-                TlScenario.feature_id == feature.id,
-                ~exists().where(TlScenarioContent.scenario_id == TlScenario.id),
-                ~exists().where(TlScenarioAlias.scenario_id == TlScenario.id),
-            )
-            .order_by(TlScenario.number)
-            .limit(1)
-        )
-    ).scalar_one_or_none()
-    if scenario is None:
-        number = feature.next_scenario_number
-        feature.next_scenario_number = number + 1
-        scenario = TlScenario(
-            feature_id=feature.id,
-            number=number,
-            tag=scenario_tag(scope_code, feature.number, number),
-        )
-        db.add(scenario)
+    # A number freed by a scenario removed from the only draft it ever lived in is reused only
+    # when the person chooses it; otherwise the scenario takes the next number in sequence.
+    scenario = await _pick_scenario(db, feature, scope_code, data.number)
     await db.flush()
     max_pos = (
         await db.execute(
@@ -684,6 +807,34 @@ async def add_scenario(
     rev.lock_version += 1
     await db.commit()
     return _scenario_out(scenario, content)
+
+
+async def _pick_scenario(
+    db: AsyncSession, feature: TlFeature, scope_code: str, wanted: int | None
+) -> TlScenario:
+    """Identity of a new scenario of `feature` (locked): the next number, or a free one chosen."""
+    if wanted is not None and wanted != feature.next_scenario_number:
+        free, unused = await _free_scenario_gaps(db, feature, scope_code)
+        if wanted not in free:
+            raise NumberNotFreeError(wanted)
+        if wanted in unused:
+            return unused[wanted]
+        scenario = TlScenario(
+            feature_id=feature.id,
+            number=wanted,
+            tag=scenario_tag(scope_code, feature.number, wanted),
+        )
+        db.add(scenario)
+        return scenario
+    number = feature.next_scenario_number
+    feature.next_scenario_number = number + 1
+    scenario = TlScenario(
+        feature_id=feature.id,
+        number=number,
+        tag=scenario_tag(scope_code, feature.number, number),
+    )
+    db.add(scenario)
+    return scenario
 
 
 async def _load_content(

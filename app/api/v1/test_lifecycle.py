@@ -36,6 +36,7 @@ from app.schemas.test_lifecycle import (
     TlFeatureListItem,
     TlFeatureNrt,
     TlFeatureUpdate,
+    TlFreeNumbers,
     TlGherkinValidateOut,
     TlGherkinValidateRequest,
     TlGitStatusOut,
@@ -168,6 +169,16 @@ async def update_scope(scope_id: uuid.UUID, body: TlScopeUpdate, db: DbDep) -> T
     if old_code is not None and old_code != new_code:
         out.alignment_error = await _refresh_alignment(db, [(old_code, new_code)])
     return out
+
+
+@router.get("/scopes/{scope_id}/free-feature-numbers", response_model=TlFreeNumbers)
+async def scope_free_feature_numbers(scope_id: uuid.UUID, db: DbDep) -> TlFreeNumbers:
+    """Numbers a new feature of the scope can take: the gaps left by deleted features and the
+    next one in sequence."""
+    try:
+        return await features_svc.free_feature_numbers(db, scope_id)
+    except Exception as exc:
+        raise _translate(exc) from exc
 
 
 @router.get("/scopes/{scope_id}/delete-preview", response_model=TlDeletePreview)
@@ -306,6 +317,14 @@ def _translate(exc: Exception) -> HTTPException:
             detail={
                 "code": "jira_key_not_linked",
                 "message": f"Issue Jira non collegate: {', '.join(exc.keys)}",
+            },
+        )
+    if isinstance(exc, features_svc.NumberNotFreeError):
+        return HTTPException(
+            status_code=409,
+            detail={
+                "code": "number_not_free",
+                "message": f"Il numero {exc.number} non è più libero: scegline un altro.",
             },
         )
     if isinstance(exc, features_svc.FeatureNotFoundError):
@@ -692,6 +711,16 @@ async def feature_path_check(
 async def list_category_tags(db: DbDep) -> list[str]:
     """Tag suggeriti per gli scenari (catalogo, tag base e tag in uso)."""
     return list(await category_tags(db))
+
+
+@router.get("/features/{feature_id}/free-scenario-numbers", response_model=TlFreeNumbers)
+async def feature_free_scenario_numbers(feature_id: uuid.UUID, db: DbDep) -> TlFreeNumbers:
+    """Numbers a new scenario of the feature can take: the gaps left by scenarios removed from
+    the only draft they lived in and the next one in sequence."""
+    try:
+        return await features_svc.free_scenario_numbers(db, feature_id)
+    except Exception as exc:
+        raise _translate(exc) from exc
 
 
 @router.get("/features/{feature_id}/nrt", response_model=TlFeatureNrt)

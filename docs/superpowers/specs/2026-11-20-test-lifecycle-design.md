@@ -62,7 +62,7 @@ Tutte le tabelle nuove stanno nello schema `qachub`, accanto alle tabelle NRT.
   *Scelta mia:* gli "ambiti" delle pagine attuali sono in realtà sotto-ambiti (FdR1/FdR3), da cui il livello "area".
 - **Studio di contesto** (`tl_context_studies`): documento per Ambito (o per gruppo di feature) con sezioni fisse dal template attuale: obiettivo e scope, contesto (attori, dipendenze), modello a stati, mappa API, macro-scenari, note tecniche, rischi. Contenuto rich-text/markdown per sezione. Stato: bozza / in review / approvato. Una Feature può riferire uno Studio.
 - **Feature** (`tl_features`): l'attuale FEAT. Campi:
-  - codice `FEAT_<NNN>_<Ambito>` assegnato dal sistema (progressivo per Ambito, immutabile);
+  - codice `FEAT_<NNN>_<Ambito>` assegnato dal sistema (progressivo per Ambito, immutabile; il numero di una feature eliminata prima di arrivare su Git torna libero e chi crea la successiva sceglie se riusarlo o proseguire in sequenza);
   - titolo e descrizione (`Funzionalità:` + narrativa);
   - stato (§6);
   - owner design (QA Analyst), reviewer, owner implementazione (QA Engineer): utenti dell'hub;
@@ -71,7 +71,7 @@ Tutte le tabelle nuove stanno nello schema `qachub`, accanto alle tabelle NRT.
   - stima progettazione e implementazione (G/U);
   - Contesto Gherkin (step `Dato`/`E` comuni);
   - percorso del file su Git, ultimo commit sincronizzato, PR aperta.
-- **Scenario** (`tl_scenarios`): figlio della Feature. Campi: numero progressivo (`01`, `02`, … immutabile, mai riusato), tag identità `@<PREFISSO>_<NNN>_<NN>`, titolo, tipo (`Scenario` / `Schema dello scenario`), polarità (positivo/negativo), tag aggiuntivi da lista controllata (es. `@runnable`), step (testo Gherkin), tabella Esempi, link di dettaglio a requisito/anchor, stato logico (attivo / rimosso). Gli scenari rimossi restano per lo storico.
+- **Scenario** (`tl_scenarios`): figlio della Feature. Campi: numero progressivo (`01`, `02`, … immutabile; quello di uno scenario rimosso dall'unica bozza in cui è esistito torna libero e chi crea il successivo sceglie se riusarlo o proseguire in sequenza, quello di uno scenario presente in altre revisioni o con alias mai), tag identità `@<PREFISSO>_<NNN>_<NN>`, titolo, tipo (`Scenario` / `Schema dello scenario`), polarità (positivo/negativo), tag aggiuntivi da lista controllata (es. `@runnable`), step (testo Gherkin), tabella Esempi, link di dettaglio a requisito/anchor, stato logico (attivo / rimosso). Gli scenari rimossi restano per lo storico.
 - **Revisioni** (`tl_feature_revisions`), *scelta mia*: il contenuto (metadati di progettazione, Contesto, scenari) appartiene a una revisione, non direttamente alla Feature. Una Feature ha:
   - al massimo una **revisione pubblicata**: l'ultima approvata e allineata a Git;
   - al massimo una **revisione di lavoro** aperta: bozza, in review o approvata con PR aperta.
