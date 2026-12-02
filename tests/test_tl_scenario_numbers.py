@@ -30,3 +30,25 @@ async def test_a_published_scenario_number_is_never_reused(
     assert added.status_code == 201, added.text
     assert added.json()["number"] not in taken
     assert added.json()["number"] > max(taken)
+
+
+async def test_a_published_scenario_number_is_never_offered_nor_accepted(
+    client, scope, actor, reviewer, fake
+):
+    done, _ = await _merged(client, scope, actor, reviewer, fake)
+    resp, _published = await _reopen(client, done, actor)
+    assert resp.status_code == 200, resp.text
+    draft = (await _get(client, done["id"], actor["email"]))["working_revision"]
+    first = draft["scenarios"][0]
+    url = f"{BASE}/features/{done['id']}/revisions/{draft['id']}/scenarios"
+    gone = await client.delete(f"{url}/{first['id']}", params={"actor_email": actor["email"]})
+    assert gone.status_code == 200
+
+    free = await client.get(f"{BASE}/features/{done['id']}/free-scenario-numbers")
+    assert free.status_code == 200, free.text
+    assert first["number"] not in free.json()["free"]
+    refused = await client.post(
+        url, json={"actor_email": actor["email"], "title": "Nuovo", "number": first["number"]}
+    )
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["detail"]["code"] == "number_not_free"

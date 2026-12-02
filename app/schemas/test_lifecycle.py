@@ -332,9 +332,18 @@ class TlFeatureCreate(BaseModel):
     title: str
     design_owner_id: uuid.UUID | None = None
     test_type: TestType | None = None
+    # a free number of the scope (a gap) or the next one; None = next in sequence
+    number: int | None = Field(default=None, ge=1)
     actor_email: str
 
     _v_title = field_validator("title")(_feature_title)
+
+
+class TlFreeNumbers(BaseModel):
+    """Numbers that can be given to a new feature (of a scope) or scenario (of a feature)."""
+
+    free: list[int]  # gaps left by deletions, ascending
+    next: int  # the next number in sequence
 
 
 class TlFeatureUpdate(BaseModel):
@@ -407,6 +416,8 @@ class TlScenarioCreate(BaseModel):
     title: str
     kind: TlScenarioKind = TlScenarioKind.SCENARIO
     polarity: TlPolarity = TlPolarity.POSITIVO
+    # a free number of the feature (a gap) or the next one; None = next in sequence
+    number: int | None = Field(default=None, ge=1)
 
     _v_title = field_validator("title")(_scenario_title)
 
