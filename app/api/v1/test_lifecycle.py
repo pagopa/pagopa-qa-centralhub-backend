@@ -552,8 +552,9 @@ async def list_features(
     scope_id: uuid.UUID | None = None,
     status: TlFeatureStatus | None = None,
     owner_id: uuid.UUID | None = None,
+    tags: str | None = None
 ) -> list[TlFeatureListItem]:
-    return await features_svc.list_features(db, scope_id, status, owner_id)
+    return await features_svc.list_features(db, scope_id, status, owner_id, tags)
 
 
 async def _refresh_alignment(db, pairs: list[tuple[str, str]]) -> str | None:

@@ -7297,6 +7297,16 @@
               "format": "uuid",
               "nullable": true
             }
+          },
+          {
+            "name": "tags",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "title": "Tags",
+              "type": "string",
+              "nullable": true
+            }
           }
         ],
         "responses": {

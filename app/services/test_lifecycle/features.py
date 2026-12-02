@@ -2,8 +2,7 @@ from __future__ import annotations
 
 import uuid
 from typing import Any
-
-from sqlalchemy import exists, func, or_, select
+from sqlalchemy import exists, func, or_, select, cast, VARCHAR
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.test_lifecycle import (
@@ -512,6 +511,7 @@ async def list_features(
     scope_id: uuid.UUID | None = None,
     status: TlFeatureStatus | None = None,
     owner_id: uuid.UUID | None = None,
+    tags: str | None = None,
 ) -> list[TlFeatureListItem]:
     stmt = (
         select(TlFeature, TlScope.code, undeletable_clause())
@@ -528,6 +528,16 @@ async def list_features(
                 TlFeature.reviewer_id == owner_id,
             )
         )
+
+    if tags is not None:
+        requested_tags = tags.split(',')
+        stmt = stmt.join(TlScenario, TlScenario.feature_id == TlFeature.id, isouter=True)\
+                 .join(TlScenarioContent, TlScenarioContent.scenario_id == TlScenario.id, isouter=True)\
+                 .where(*(
+                    cast(TlScenarioContent.extra_tags, VARCHAR).contains(tag.strip(), autoescape=True)
+                    for tag in requested_tags
+                 )).group_by(TlFeature.id, TlScope.code, undeletable_clause())
+
     rows = (await db.execute(stmt)).all()
     working = await working_statuses(db, [f for f, _, _ in rows])
     if status is not None:
