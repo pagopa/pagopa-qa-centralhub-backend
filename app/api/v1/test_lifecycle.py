@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import logging
 import uuid
 from dataclasses import asdict
-from typing import Literal
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, HTTPException, Query, status
 from sqlalchemy import case, select
@@ -18,6 +19,11 @@ from app.models.test_lifecycle import (
     TlStepPhrase,
 )
 from app.schemas.test_lifecycle import (
+    TlAdoptOut,
+    TlAdoptRequest,
+    TlBranchPull,
+    TlBranchPush,
+    TlBranchSync,
     TlCommentCreate,
     TlCommentOut,
     TlCommentResolve,
@@ -26,6 +32,7 @@ from app.schemas.test_lifecycle import (
     TlDeleteResult,
     TlFeatureCreate,
     TlFeatureDetail,
+    TlFeatureImportCreate,
     TlFeatureListItem,
     TlFeatureNrt,
     TlFeatureUpdate,
@@ -36,15 +43,22 @@ from app.schemas.test_lifecycle import (
     TlHistoryItem,
     TlImportGitRequest,
     TlImportGitResult,
+    TlImportPreview,
+    TlImportPreviewRequest,
+    TlIssueActor,
     TlIssueOut,
     TlIssueUpdate,
     TlJiraActorRequest,
     TlJiraLink,
+    TlMoveRequest,
+    TlMoveResult,
     TlNrtRunLink,
+    TlPathCheck,
     TlPreviewOut,
     TlPrRequest,
     TlRebaseApply,
     TlRebaseView,
+    TlRestoreHeaderOut,
     TlRevisionOut,
     TlRevisionUpdate,
     TlScenarioCreate,
@@ -55,13 +69,18 @@ from app.schemas.test_lifecycle import (
     TlScopeUpdate,
     TlStepPhraseOut,
     TlSynopsisOut,
+    TlTagCleanup,
+    TlTagCleanupApply,
     TlTransitionRequest,
     TlVersionOut,
 )
+from app.services.test_lifecycle import adopt as adopt_svc
+from app.services.test_lifecycle import branch_sync as branch_sync_svc
 from app.services.test_lifecycle import deletion as deletion_svc
+from app.services.test_lifecycle import feature_import as feature_import_svc
 from app.services.test_lifecycle import features as features_svc
 from app.services.test_lifecycle import git_client as git_client_mod
-from app.services.test_lifecycle import git_import_file
+from app.services.test_lifecycle import git_import_file, migration_align
 from app.services.test_lifecycle import git_publish as git_publish_svc
 from app.services.test_lifecycle import git_sync as git_sync_svc
 from app.services.test_lifecycle import history as history_svc
@@ -70,15 +89,32 @@ from app.services.test_lifecycle import jira_client as jira_client_mod
 from app.services.test_lifecycle import jira_tasks as jira_tasks_svc
 from app.services.test_lifecycle import nrt as nrt_svc
 from app.services.test_lifecycle import rebase as rebase_svc
+from app.services.test_lifecycle import rekey as rekey_svc
+from app.services.test_lifecycle import repo_path as repo_path_svc
+from app.services.test_lifecycle import restore_header as restore_svc
 from app.services.test_lifecycle import reviews as reviews_svc
 from app.services.test_lifecycle import scopes as scopes_svc
 from app.services.test_lifecycle import synopsis as synopsis_svc
+from app.services.test_lifecycle import tag_cleanup as tag_cleanup_svc
+from app.services.test_lifecycle import test_objects as test_objects_svc
 from app.services.test_lifecycle import workflow as workflow_svc
 from app.services.test_lifecycle.actors import UnknownActorError, resolve_actor
-from app.services.test_lifecycle.category_tags import UnknownExtraTagError, category_tags
+from app.services.test_lifecycle.category_tags import category_tags
 from app.services.test_lifecycle.git_client import TlGitError, TlGitNotConfigured
 
+logger = logging.getLogger(__name__)
+
 router = APIRouter()
+
+
+def _test_object_unknown() -> HTTPException:
+    return HTTPException(
+        status_code=422,
+        detail={
+            "code": "test_object_unknown",
+            "message": "Test object sconosciuto: scegline uno dall'elenco",
+        },
+    )
 
 
 @router.get("/scopes", response_model=list[TlScopeOut])
@@ -98,6 +134,8 @@ async def create_scope(body: TlScopeCreate, db: DbDep) -> TlScopeOut:
                 "message": "Esiste già un ambito con questo codice",
             },
         ) from exc
+    except test_objects_svc.TestObjectUnknownError as exc:
+        raise _test_object_unknown() from exc
     except (jira_tasks_svc.JiraIssueNotFound, jira_tasks_svc.JiraNotAnEpic) as exc:
         raise _translate(exc) from exc
     return await scopes_svc.get_scope_out(db, scope)
@@ -105,18 +143,18 @@ async def create_scope(body: TlScopeCreate, db: DbDep) -> TlScopeOut:
 
 @router.patch("/scopes/{scope_id}", response_model=TlScopeOut)
 async def update_scope(scope_id: uuid.UUID, body: TlScopeUpdate, db: DbDep) -> TlScopeOut:
+    old_code = (
+        await db.execute(select(TlScope.code).where(TlScope.id == scope_id))
+    ).scalar_one_or_none()
+    await db.rollback()
     try:
         scope = await scopes_svc.update_scope(db, scope_id, body)
     except scopes_svc.ScopeNotFoundError as exc:
         raise HTTPException(status_code=404, detail="Ambito non trovato") from exc
-    except scopes_svc.ScopeCodeLockedError as exc:
-        raise HTTPException(
-            status_code=409,
-            detail={
-                "code": "scope_code_locked",
-                "message": "Il codice dell'ambito non può cambiare: esistono già feature",
-            },
-        ) from exc
+    except (scopes_svc.ScopeCodeBlockedError, rekey_svc.MigrationRunningError) as exc:
+        raise _translate(exc) from exc
+    except test_objects_svc.TestObjectUnknownError as exc:
+        raise _test_object_unknown() from exc
     except scopes_svc.ScopeCodeConflictError as exc:
         raise HTTPException(
             status_code=409,
@@ -127,7 +165,11 @@ async def update_scope(scope_id: uuid.UUID, body: TlScopeUpdate, db: DbDep) -> T
         ) from exc
     except (jira_tasks_svc.JiraIssueNotFound, jira_tasks_svc.JiraNotAnEpic) as exc:
         raise _translate(exc) from exc
-    return await scopes_svc.get_scope_out(db, scope)
+    new_code = scope.code
+    out = await scopes_svc.get_scope_out(db, scope)
+    if old_code is not None and old_code != new_code:
+        out.alignment_error = await _refresh_alignment(db, [(old_code, new_code)])
+    return out
 
 
 @router.get("/scopes/{scope_id}/delete-preview", response_model=TlDeletePreview)
@@ -162,6 +204,68 @@ def _translate(exc: Exception) -> HTTPException:
         )
     if isinstance(exc, issues_svc.IssueNotFoundError):
         return HTTPException(status_code=404, detail="Anomalia non trovata")
+    if isinstance(exc, adopt_svc.AdoptParseError):
+        return HTTPException(
+            status_code=422,
+            detail={
+                "code": "adopt_parse_error",
+                "message": "Il feature file non è leggibile",
+                "reasons": exc.reasons,
+            },
+        )
+    if isinstance(exc, adopt_svc.AdoptScopeRequired):
+        return HTTPException(
+            status_code=422, detail={"code": "adopt_scope_required", "message": exc.message}
+        )
+    if isinstance(exc, adopt_svc.AdoptFileMissing):
+        return HTTPException(
+            status_code=404, detail={"code": "adopt_file_missing", "message": exc.message}
+        )
+    if isinstance(exc, adopt_svc.AdoptConflict):
+        return HTTPException(
+            status_code=409, detail={"code": "adopt_conflict", "message": exc.message}
+        )
+    if isinstance(exc, adopt_svc.AdoptNotApplicable):
+        return HTTPException(
+            status_code=409, detail={"code": "adopt_not_applicable", "message": exc.message}
+        )
+    if isinstance(exc, restore_svc.RestoreFileMissing):
+        return HTTPException(
+            status_code=404, detail={"code": "restore_file_missing", "message": exc.message}
+        )
+    if isinstance(exc, restore_svc.RestoreConflict):
+        return HTTPException(
+            status_code=409, detail={"code": "restore_conflict", "message": exc.message}
+        )
+    if isinstance(exc, restore_svc.RestoreNotApplicable):
+        return HTTPException(
+            status_code=409, detail={"code": "restore_not_applicable", "message": exc.message}
+        )
+    if isinstance(exc, feature_import_svc.ImportAlreadyInHub):
+        return HTTPException(
+            status_code=409,
+            detail={
+                "code": "import_already_in_hub",
+                "message": f"Questo file è già la feature {exc.code}",
+                "feature_id": str(exc.feature_id),
+            },
+        )
+    if isinstance(exc, repo_path_svc.PathLockedError):
+        return HTTPException(
+            status_code=409,
+            detail={
+                "code": "path_locked",
+                "message": "La feature è pubblicata: il percorso del file non può cambiare",
+            },
+        )
+    if isinstance(exc, repo_path_svc.PathInUseError):
+        return HTTPException(
+            status_code=409,
+            detail={
+                "code": "path_in_use",
+                "message": f"Percorso già usato dalla feature {exc.code}",
+            },
+        )
     if isinstance(exc, git_import_file.ImportUrlInvalid):
         return HTTPException(
             status_code=422, detail={"code": "import_url_invalid", "message": exc.message}
@@ -178,15 +282,6 @@ def _translate(exc: Exception) -> HTTPException:
                 "code": "import_parse_error",
                 "message": "Il feature file non è leggibile",
                 "reasons": exc.reasons,
-            },
-        )
-    if isinstance(exc, UnknownExtraTagError):
-        return HTTPException(
-            status_code=422,
-            detail={
-                "code": "unknown_extra_tag",
-                "message": f"Tag non ammessi: {', '.join(exc.tags)}. "
-                f"Ammessi: {', '.join(exc.allowed)}",
             },
         )
     if isinstance(exc, deletion_svc.FeatureNotDeletableError):
@@ -243,6 +338,10 @@ def _translate(exc: Exception) -> HTTPException:
                 "message": "La revisione è stata modificata da qualcun altro: ricarica e riprova",
             },
         )
+    if isinstance(exc, tag_cleanup_svc.TagCleanupConflictError):
+        return HTTPException(
+            status_code=409, detail={"code": "tag_cleanup_conflict", "message": exc.message}
+        )
     if isinstance(exc, features_svc.RevisionLockedError):
         return HTTPException(
             status_code=409,
@@ -284,6 +383,10 @@ def _translate(exc: Exception) -> HTTPException:
                 "message": f"Già collegato a {exc.key}",
                 "key": exc.key,
             },
+        )
+    if isinstance(exc, jira_tasks_svc.JiraEpicRequired):
+        return HTTPException(
+            status_code=409, detail={"code": "jira_epic_required", "message": str(exc)}
         )
     if isinstance(exc, jira_tasks_svc.JiraTaskNotAllowed):
         return HTTPException(
@@ -359,6 +462,57 @@ def _translate(exc: Exception) -> HTTPException:
         return HTTPException(
             status_code=502, detail={"code": "github_error", "message": exc.message}
         )
+    if isinstance(exc, rekey_svc.AdaptBlockedError):
+        return HTTPException(
+            status_code=409,
+            detail={
+                "code": "adapt_blocked",
+                "message": "Alcune feature non si possono adeguare: sono già sul repository "
+                "con i codici e i tag attuali",
+                "blocked": [
+                    {**b, "feature_id": str(b["feature_id"])} for b in exc.blocked
+                ],
+            },
+        )
+    if isinstance(exc, scopes_svc.ScopeCodeBlockedError):
+        return HTTPException(
+            status_code=409,
+            detail={
+                "code": "scope_code_blocked",
+                "message": "Il codice non si può cambiare: alcune feature sono già sul "
+                "repository con i codici e i tag attuali",
+                "blocked": [{**b, "feature_id": str(b["feature_id"])} for b in exc.blocked],
+            },
+        )
+    if isinstance(exc, rekey_svc.MigrationRunningError):
+        return HTTPException(
+            status_code=409,
+            detail={
+                "code": "migration_in_progress",
+                "message": "Una migrazione è in corso: riprova tra poco",
+            },
+        )
+    if isinstance(exc, branch_sync_svc.RepoChangedError):
+        return HTTPException(
+            status_code=409,
+            detail={
+                "code": "repo_changed",
+                "message": "Il file sul branch è cambiato dall'ultima sincronizzazione",
+            },
+        )
+    if isinstance(exc, branch_sync_svc.InvalidBranchNameError):
+        return HTTPException(
+            status_code=422, detail={"code": "invalid_branch_name", "message": exc.message}
+        )
+    if isinstance(exc, branch_sync_svc.SyncNotAllowedError):
+        return HTTPException(
+            status_code=409,
+            detail={
+                "code": "sync_not_allowed",
+                "message": "La sincronizzazione serve una bozza con un branch di lavoro "
+                "e non può girare due volte insieme",
+            },
+        )
     if isinstance(exc, git_publish_svc.PublishNotAllowedError):
         return HTTPException(
             status_code=409,
@@ -404,11 +558,63 @@ async def list_features(
     return await features_svc.list_features(db, scope_id, status, owner_id)
 
 
+async def _refresh_alignment(db, pairs: list[tuple[str, str]]) -> str | None:
+    """Best effort after a change already committed: never turns it into an error."""
+    try:
+        try:
+            client = git_client_mod.get_git_client()
+        except TlGitNotConfigured:
+            client = None
+        return await migration_align.refresh_after_change(db, client, pairs)
+    except Exception:
+        logger.exception("Aggiornamento delle PR di allineamento non riuscito")
+        return "Aggiornamento delle PR di allineamento non riuscito"
+
+
+@router.post("/features/move", response_model=TlMoveResult)
+async def move_features(body: TlMoveRequest, db: DbDep) -> TlMoveResult:
+    """Sposta feature in un altro ambito, tutto o niente. Le feature prendono codice, numero e
+    tag dell'ambito di arrivo (solo se non sono già sul repo con i codici dell'hub: 409
+    `adapt_blocked` con l'elenco)."""
+    try:
+        actor = await resolve_actor(db, body.actor_email)
+        moved, skipped = await rekey_svc.move_features(
+            db, body.feature_ids, body.target_scope_id, actor
+        )
+        alignment_error = None
+        if moved:
+            pairs = [(m.old_scope_code, m.new_scope_code) for m in moved]
+            alignment_error = await _refresh_alignment(db, pairs)
+        return TlMoveResult(moved=moved, skipped=skipped, alignment_error=alignment_error)
+    except Exception as exc:
+        raise _translate(exc) from exc
+
+
 @router.post("/features", response_model=TlFeatureDetail, status_code=status.HTTP_201_CREATED)
 async def create_feature(body: TlFeatureCreate, db: DbDep) -> TlFeatureDetail:
     try:
         feature_id = await features_svc.create_feature(db, body)
         return await features_svc.get_feature_detail(db, feature_id)
+    except Exception as exc:
+        raise _translate(exc) from exc
+
+
+@router.post("/features/import-preview", response_model=TlImportPreview)
+async def feature_import_preview(body: TlImportPreviewRequest, db: DbDep) -> TlImportPreview:
+    """What creating a feature from this file would import. Writes nothing."""
+    try:
+        return await feature_import_svc.preview_import(db, body, git_client_mod.get_git_client)
+    except Exception as exc:
+        raise _translate(exc) from exc
+
+
+@router.post(
+    "/features/import", response_model=TlImportGitResult, status_code=status.HTTP_201_CREATED
+)
+async def create_feature_from_file(body: TlFeatureImportCreate, db: DbDep) -> TlImportGitResult:
+    """Creates a feature with its draft filled from a feature file (uploaded or on Git)."""
+    try:
+        return await feature_import_svc.create_from_file(db, body, git_client_mod.get_git_client)
     except Exception as exc:
         raise _translate(exc) from exc
 
@@ -456,24 +662,36 @@ async def import_git(
         raise _translate(exc) from exc
 
 
-@router.post("/features/{feature_id}/import-cleanup", response_model=TlFeatureDetail)
-async def retry_import_cleanup(
-    feature_id: uuid.UUID, body: TlJiraActorRequest, db: DbDep
-) -> TlFeatureDetail:
-    """Riprova la PR che toglie il file importato dal branch di partenza."""
+@router.get("/features/{feature_id}/path-check", response_model=TlPathCheck)
+async def feature_path_check(
+    feature_id: uuid.UUID, path: Annotated[str, Query(max_length=500)], db: DbDep
+) -> TlPathCheck:
+    """Whether a file already exists at `path` on the base branch (a warning, never a block)."""
     try:
-        await resolve_actor(db, body.actor_email)
-        client = git_client_mod.get_git_client()
-        await git_import_file.open_cleanup_pr(db, feature_id, client, force=True)
-        db.expunge_all()
-        return await features_svc.get_feature_detail(db, feature_id, body.actor_email)
+        detail = await features_svc.get_feature_detail(db, feature_id)  # 404 when unknown
+        clean = repo_path_svc.validate_repo_path(path)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=422, detail={"code": "path_invalid", "message": str(exc)}
+        ) from exc
     except Exception as exc:
         raise _translate(exc) from exc
+    source = detail.import_source or {}
+    if clean == detail.git_path or (
+        source.get("branch") == settings.tl_base_branch and source.get("path") == clean
+    ):
+        return TlPathCheck(exists_on_base=False)  # that file is this feature's own
+    try:
+        client = git_client_mod.get_git_client()
+        found = await client.get_file(clean, settings.tl_base_branch)
+    except (git_client_mod.TlGitNotConfigured, git_client_mod.TlGitError):
+        return TlPathCheck(exists_on_base=False)
+    return TlPathCheck(exists_on_base=found is not None)
 
 
 @router.get("/category-tags", response_model=list[str])
 async def list_category_tags(db: DbDep) -> list[str]:
-    """Tag di categoria ammessi sugli scenari."""
+    """Tag suggeriti per gli scenari (catalogo, tag base e tag in uso)."""
     return list(await category_tags(db))
 
 
@@ -563,6 +781,26 @@ async def remove_scenario(
         raise _translate(exc) from exc
 
 
+@router.get("/features/{feature_id}/tag-cleanup", response_model=TlTagCleanup)
+async def get_tag_cleanup(feature_id: uuid.UUID, db: DbDep) -> TlTagCleanup:
+    """Scenari che portano tag di test-type (@e2e, @integration, @api) e cosa si propone."""
+    try:
+        return await tag_cleanup_svc.preview(db, feature_id)
+    except Exception as exc:
+        raise _translate(exc) from exc
+
+
+@router.post("/features/{feature_id}/tag-cleanup", response_model=TlFeatureDetail)
+async def apply_tag_cleanup(
+    feature_id: uuid.UUID, body: TlTagCleanupApply, db: DbDep
+) -> TlFeatureDetail:
+    """Toglie i tag di test-type dagli scenari della bozza e imposta quello del file."""
+    try:
+        return await tag_cleanup_svc.apply(db, feature_id, body.actor_email)
+    except Exception as exc:
+        raise _translate(exc) from exc
+
+
 @router.post(
     "/features/{feature_id}/revisions/{revision_id}/transitions",
     response_model=TlFeatureDetail,
@@ -582,18 +820,20 @@ async def transition_revision(
     """
     try:
         return await workflow_svc.apply_transition(
-            db, feature_id, revision_id, body.action, body.actor_email, body.note
+            db, feature_id, revision_id, body.action, body.actor_email, body.note, body.branch_name
         )
     except Exception as exc:
         raise _translate(exc) from exc
 
 
 async def _jira_task(
-    db: DbDep, feature_id: uuid.UUID, kind: str, actor_email: str
+    db: DbDep, feature_id: uuid.UUID, kind: str, actor_email: str, epic_key: str | None = None
 ) -> TlFeatureDetail:
     await resolve_actor(db, actor_email)  # 403 prima di chiamare Jira
     client = jira_client_mod.get_jira_client()
-    warning = await jira_tasks_svc.create_task(db, feature_id, kind, actor_email, client)
+    warning = await jira_tasks_svc.create_task(
+        db, feature_id, kind, actor_email, client, epic_key
+    )
     detail = await features_svc.get_feature_detail(db, feature_id, actor_email)
     detail.jira_warning = warning
     return detail
@@ -605,7 +845,7 @@ async def create_jira_design_task(
 ) -> TlFeatureDetail:
     """Crea (o ritrova) il task Jira di progettazione: revisione in bozza, chiave vuota."""
     try:
-        return await _jira_task(db, feature_id, "design", body.actor_email)
+        return await _jira_task(db, feature_id, "design", body.actor_email, body.epic_key)
     except Exception as exc:
         raise _translate(exc) from exc
 
@@ -616,7 +856,7 @@ async def create_jira_impl_task(
 ) -> TlFeatureDetail:
     """Crea (o ritrova) il task Jira di implementazione: feature approvata, chiave vuota."""
     try:
-        return await _jira_task(db, feature_id, "impl", body.actor_email)
+        return await _jira_task(db, feature_id, "impl", body.actor_email, body.epic_key)
     except Exception as exc:
         raise _translate(exc) from exc
 
@@ -707,6 +947,62 @@ async def publish_revision_pr(
         actor = await resolve_actor(db, body.actor_email)
         client = git_client_mod.get_git_client()
         return await git_publish_svc.publish_revision(db, feature_id, revision_id, actor, client)
+    except Exception as exc:
+        raise _translate(exc) from exc
+
+
+@router.get(
+    "/features/{feature_id}/revisions/{revision_id}/git-sync", response_model=TlBranchSync
+)
+async def get_branch_sync(
+    feature_id: uuid.UUID, revision_id: uuid.UUID, db: DbDep
+) -> TlBranchSync:
+    """Confronto della bozza con il suo branch di lavoro. Non scrive mai; un guasto di Git è
+    uno stato (`unreachable`, `not_configured`), mai un errore."""
+    try:
+        try:
+            client = git_client_mod.get_git_client()
+        except TlGitNotConfigured:
+            client = branch_sync_svc.NoGitClient()
+        out = await branch_sync_svc.get_status(db, feature_id, revision_id, client)
+        return TlBranchSync(**asdict(out))
+    except Exception as exc:
+        raise _translate(exc) from exc
+
+
+@router.post(
+    "/features/{feature_id}/revisions/{revision_id}/git-sync/push",
+    response_model=TlBranchSync,
+)
+async def push_branch_sync(
+    feature_id: uuid.UUID, revision_id: uuid.UUID, body: TlBranchPush, db: DbDep
+) -> TlBranchSync:
+    """"Salva tutti": un commit del feature file sul branch di lavoro (solo bozze). Se il file
+    sul branch è cambiato: 409 `repo_changed`, salvo `overwrite`. Senza token 503."""
+    try:
+        actor = await resolve_actor(db, body.actor_email)
+        client = git_client_mod.get_git_client()
+        out = await branch_sync_svc.push(
+            db, feature_id, revision_id, actor, client, overwrite=body.overwrite
+        )
+        return TlBranchSync(**asdict(out))
+    except Exception as exc:
+        raise _translate(exc) from exc
+
+
+@router.post(
+    "/features/{feature_id}/revisions/{revision_id}/git-sync/pull",
+    response_model=TlFeatureDetail,
+)
+async def pull_branch_sync(
+    feature_id: uuid.UUID, revision_id: uuid.UUID, body: TlBranchPull, db: DbDep
+) -> TlFeatureDetail:
+    """"Accetta dal repo": sostituisce il contenuto della bozza con il file del branch (solo
+    bozze). File non leggibile 422 `import_parse_error`; file assente 404."""
+    try:
+        actor = await resolve_actor(db, body.actor_email)
+        client = git_client_mod.get_git_client()
+        return await branch_sync_svc.pull(db, feature_id, revision_id, actor, client)
     except Exception as exc:
         raise _translate(exc) from exc
 
@@ -849,6 +1145,35 @@ async def update_issue(issue_id: uuid.UUID, body: TlIssueUpdate, db: DbDep) -> T
     try:
         return await issues_svc.update_issue(
             db, issue_id, TlIssueStatus(body.status), body.actor_email
+        )
+    except Exception as exc:
+        raise _translate(exc) from exc
+
+
+@router.post("/issues/{issue_id}/import", response_model=TlAdoptOut)
+async def import_issue_file(issue_id: uuid.UUID, body: TlAdoptRequest, db: DbDep) -> TlAdoptOut:
+    """Imports the feature file of an `unmanaged_file` / `unknown_feature_code` issue into the
+    hub; a file without the hub's header gets an alignment pull request."""
+    try:
+        return await adopt_svc.adopt_file(
+            db,
+            issue_id,
+            body.actor_email,
+            git=git_client_mod.get_git_client(),
+            scope_code=body.scope_code,
+        )
+    except Exception as exc:
+        raise _translate(exc) from exc
+
+
+@router.post("/issues/{issue_id}/restore-header", response_model=TlRestoreHeaderOut)
+async def restore_issue_header(
+    issue_id: uuid.UUID, body: TlIssueActor, db: DbDep
+) -> TlRestoreHeaderOut:
+    """Opens the pull request that gives a managed file its `# qa-hub:` header back."""
+    try:
+        return await restore_svc.restore_header(
+            db, issue_id, body.actor_email, git=git_client_mod.get_git_client()
         )
     except Exception as exc:
         raise _translate(exc) from exc

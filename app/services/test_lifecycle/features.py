@@ -3,7 +3,7 @@ from __future__ import annotations
 import uuid
 from typing import Any
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import exists, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.test_lifecycle import (
@@ -14,6 +14,7 @@ from app.models.test_lifecycle import (
     TlIssueStatus,
     TlRevisionStatus,
     TlScenario,
+    TlScenarioAlias,
     TlScenarioContent,
     TlScenarioKind,
     TlScope,
@@ -33,14 +34,21 @@ from app.schemas.test_lifecycle import (
 )
 from app.services.test_lifecycle import history, jira_tasks
 from app.services.test_lifecycle.actors import UnknownActorError, resolve_actor
-from app.services.test_lifecycle.category_tags import check_extra_tags
+from app.services.test_lifecycle.alias_guard import number_held_by_aliases
 from app.services.test_lifecycle.deletable import undeletable_clause
+from app.services.test_lifecycle.display_status import (
+    display_status,
+    is_running,
+    working_statuses,
+)
 from app.services.test_lifecycle.gherkin import (
     feature_code,
     scenario_tag,
     validate_steps,
 )
+from app.services.test_lifecycle.repo_path import PathInUseError, PathLockedError, path_in_use
 from app.services.test_lifecycle.scopes import ScopeNotFoundError
+from app.services.test_lifecycle.tags import DEFAULT_STATUS, default_test_type
 
 
 class FeatureNotFoundError(Exception):
@@ -193,6 +201,7 @@ async def _revision_out(db: AsyncSession, rev: TlFeatureRevision) -> TlRevisionO
         pr_url=rev.pr_url,
         pr_state=rev.pr_state,
         pr_error=rev.pr_error,
+        work_branch=rev.work_branch,
         base_stale=rev.base_stale,
         merged_commit_sha=rev.merged_commit_sha,
         created_at=rev.created_at,
@@ -220,17 +229,30 @@ async def _compact_positions(db: AsyncSession, revision_id: uuid.UUID) -> None:
 # ── feature ───────────────────────────────────────────────────────────────────
 
 async def create_feature(db: AsyncSession, data: TlFeatureCreate) -> uuid.UUID:
-    # Epic QA dell'ambito: stato letto da Jira prima della transazione, per il dettaglio
+    epic_entries = await scope_epic_entries(db, data.scope_id)
+    feature, _rev, _scope, _actor = await insert_feature(db, data, epic_entries)
+    await db.commit()
+    return feature.id
+
+
+async def scope_epic_entries(db: AsyncSession, scope_id: uuid.UUID) -> dict[str, Any]:
+    """Jira state of the scope's QA Epic, read before any transaction (for the detail)."""
     scope_epic = (
-        await db.execute(select(TlScope.jira_qa_epic_key).where(TlScope.id == data.scope_id))
+        await db.execute(select(TlScope.jira_qa_epic_key).where(TlScope.id == scope_id))
     ).scalar_one_or_none()
     await db.rollback()
-    epic_entries: dict[str, Any] = {}
-    if scope_epic:
-        try:
-            epic_entries = await jira_tasks.verify_keys({"epic": scope_epic}, epics={"epic"})
-        except (jira_tasks.JiraIssueNotFound, jira_tasks.JiraNotAnEpic):
-            epic_entries = {}  # l'ambito resta con la sua Epic: la feature nasce comunque
+    if not scope_epic:
+        return {}
+    try:
+        return await jira_tasks.verify_keys({"epic": scope_epic}, epics={"epic"})
+    except (jira_tasks.JiraIssueNotFound, jira_tasks.JiraNotAnEpic):
+        return {}  # l'ambito resta con la sua Epic: la feature nasce comunque
+
+
+async def insert_feature(
+    db: AsyncSession, data: TlFeatureCreate, epic_entries: dict[str, Any]
+) -> tuple[TlFeature, TlFeatureRevision, TlScope, User]:
+    """Feature + draft revision 1 with `tl.feature.created`, flushed and not committed."""
     actor = await resolve_actor(db, data.actor_email)
     await _ensure_users(db, [data.design_owner_id])
     scope = (
@@ -244,6 +266,13 @@ async def create_feature(db: AsyncSession, data: TlFeatureCreate) -> uuid.UUID:
     if scope is None:
         raise ScopeNotFoundError(str(data.scope_id))
     number = scope.next_feature_number
+    # a code can be taken by a feature that kept it when it was moved here from another scope
+    while (
+        await db.execute(
+            select(TlFeature.id).where(TlFeature.code == feature_code(scope.code, number)).limit(1)
+        )
+    ).first() is not None or await number_held_by_aliases(db, scope.code, number):
+        number += 1
     scope.next_feature_number = number + 1
     feature = TlFeature(
         scope_id=scope.id,
@@ -251,6 +280,7 @@ async def create_feature(db: AsyncSession, data: TlFeatureCreate) -> uuid.UUID:
         code=feature_code(scope.code, number),
         status=TlFeatureStatus.DRAFT,
         design_owner_id=data.design_owner_id,
+        test_type=data.test_type or default_test_type(scope.repo_folder),
         created_by=actor.email,
         jira_cache=epic_entries,
     )
@@ -270,8 +300,7 @@ async def create_feature(db: AsyncSession, data: TlFeatureCreate) -> uuid.UUID:
         db, feature.id, "tl.feature.created", actor,
         {"code": feature.code, "title": data.title},
     )
-    await db.commit()
-    return feature.id
+    return feature, revision, scope, actor
 
 
 JIRA_KEY_FIELDS = ("jira_design_key", "jira_impl_key", "jira_qa_epic_key")
@@ -308,7 +337,7 @@ async def set_current_keys(db: AsyncSession, feature: TlFeature, **keys: str | N
 
 
 # Campi che sono guardie del submit: modificabili solo con la revisione di lavoro in bozza.
-_DRAFT_ONLY_FIELDS = ("design_owner_id", "jira_design_key")
+_DRAFT_ONLY_FIELDS = ("design_owner_id", "jira_design_key", "test_type", "target_path")
 # Il reviewer può essere riassegnato anche durante la review (R17).
 _REVIEWER_STATUSES = (TlRevisionStatus.DRAFT, TlRevisionStatus.IN_REVIEW)
 
@@ -337,6 +366,13 @@ async def update_feature(
         ).scalar_one_or_none()
     if any(k in changes for k in _DRAFT_ONLY_FIELDS) and working_status != TlRevisionStatus.DRAFT:
         raise RevisionLockedError(working_status or TlRevisionStatus.APPROVED)
+    if "target_path" in changes:
+        if feature.git_path is not None:
+            raise PathLockedError(feature.code)
+        if changes["target_path"] is not None:
+            other = await path_in_use(db, changes["target_path"], feature.id)
+            if other is not None:
+                raise PathInUseError(other)
     if "reviewer_id" in changes:
         if working_status not in _REVIEWER_STATUSES:
             raise RevisionLockedError(working_status or TlRevisionStatus.APPROVED)
@@ -383,6 +419,7 @@ async def get_feature_detail(
 ) -> TlFeatureDetail:
     # import locale: workflow importa features (helper di lock/serializzazione)
     from app.services.test_lifecycle import workflow
+    from app.services.test_lifecycle.git_publish import revision_file_path
 
     row = (
         await db.execute(
@@ -403,13 +440,13 @@ async def get_feature_detail(
         )
     ).scalar_one()
     working = published = None
-    working_rev = None
+    working_rev = published_rev = None
     if feature.working_revision_id:
         working_rev = await db.get(TlFeatureRevision, feature.working_revision_id)
         working = await _revision_out(db, working_rev) if working_rev else None
     if feature.published_revision_id:
-        rev = await db.get(TlFeatureRevision, feature.published_revision_id)
-        published = await _revision_out(db, rev) if rev else None
+        published_rev = await db.get(TlFeatureRevision, feature.published_revision_id)
+        published = await _revision_out(db, published_rev) if published_rev else None
     actor: User | None = None
     if actor_email:
         try:
@@ -425,16 +462,23 @@ async def get_feature_detail(
             db, feature.id, working_rev.id, feature.jira_design_key
         )
     )
+    file_rev = working_rev or published_rev
     return TlFeatureDetail(
         id=feature.id,
         code=feature.code,
         number=feature.number,
         status=feature.status,
+        display_status=display_status(
+            feature.status, working_rev.status if working_rev is not None else None
+        ),
+        is_running=is_running(feature.status),
         scope_id=feature.scope_id,
         scope_code=scope_code,
+        scope_name=scope.name,
         design_owner_id=feature.design_owner_id,
         reviewer_id=feature.reviewer_id,
         impl_owner_id=feature.impl_owner_id,
+        test_type=feature.test_type,
         jira_design_key=feature.jira_design_key,
         jira_impl_key=feature.jira_impl_key,
         created_by=feature.created_by,
@@ -446,6 +490,8 @@ async def get_feature_detail(
             feature, working_rev, actor, working, scope, design_reused
         ),
         git_path=feature.git_path,
+        target_path=feature.target_path,
+        file_path=revision_file_path(scope, feature, file_rev) if file_rev is not None else None,
         open_issues=open_issues,
         jira=jira_tasks.jira_links(feature, scope, product_key),
         jira_history=jira_tasks.jira_history(
@@ -474,8 +520,6 @@ async def list_features(
     )
     if scope_id is not None:
         stmt = stmt.where(TlFeature.scope_id == scope_id)
-    if status is not None:
-        stmt = stmt.where(TlFeature.status == status)
     if owner_id is not None:
         stmt = stmt.where(
             or_(
@@ -485,6 +529,15 @@ async def list_features(
             )
         )
     rows = (await db.execute(stmt)).all()
+    working = await working_statuses(db, [f for f, _, _ in rows])
+    if status is not None:
+        # `running` is the badge; every other status is the one shown
+        rows = [
+            r for r in rows
+            if (is_running(r[0].status) if status == TlFeatureStatus.RUNNING
+                else display_status(r[0].status, working.get(r[0].id)) == status)
+        ]
+    scope_names = dict((await db.execute(select(TlScope.id, TlScope.name))).all())
     shown = {
         f.id: f.working_revision_id or f.published_revision_id
         for f, _, _ in rows
@@ -522,11 +575,15 @@ async def list_features(
                 number=f.number,
                 title=titles.get(rev_id) if rev_id else None,
                 status=f.status,
+                display_status=display_status(f.status, working.get(f.id)),
+                is_running=is_running(f.status),
                 scope_id=f.scope_id,
                 scope_code=scope_code,
+                scope_name=scope_names.get(f.scope_id),
                 design_owner_id=f.design_owner_id,
                 reviewer_id=f.reviewer_id,
                 impl_owner_id=f.impl_owner_id,
+                test_type=f.test_type,
                 scenario_count=counts.get(rev_id, 0) if rev_id else 0,
                 updated_at=f.updated_at,
                 deletable=not blocked,
@@ -570,14 +627,31 @@ async def add_scenario(
     scope_code = (
         await db.execute(select(TlScope.code).where(TlScope.id == feature.scope_id))
     ).scalar_one()
-    number = feature.next_scenario_number
-    feature.next_scenario_number = number + 1
-    scenario = TlScenario(
-        feature_id=feature.id,
-        number=number,
-        tag=scenario_tag(scope_code, feature.number, number),
-    )
-    db.add(scenario)
+    # The number of a scenario removed from the only revision it ever lived in is free again: its
+    # identity has no content anywhere (and no alias), so nothing refers to it. One that appears
+    # in any revision, published or not, keeps its number consumed: history, NRT results and Git
+    # are keyed on it.
+    scenario = (
+        await db.execute(
+            select(TlScenario)
+            .where(
+                TlScenario.feature_id == feature.id,
+                ~exists().where(TlScenarioContent.scenario_id == TlScenario.id),
+                ~exists().where(TlScenarioAlias.scenario_id == TlScenario.id),
+            )
+            .order_by(TlScenario.number)
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if scenario is None:
+        number = feature.next_scenario_number
+        feature.next_scenario_number = number + 1
+        scenario = TlScenario(
+            feature_id=feature.id,
+            number=number,
+            tag=scenario_tag(scope_code, feature.number, number),
+        )
+        db.add(scenario)
     await db.flush()
     max_pos = (
         await db.execute(
@@ -593,7 +667,7 @@ async def add_scenario(
         title=data.title,
         kind=data.kind,
         polarity=data.polarity,
-        extra_tags=[],
+        extra_tags=[DEFAULT_STATUS],
         steps="",
     )
     db.add(content)
@@ -632,7 +706,6 @@ async def update_scenario(
     scenario, content = await _load_content(db, rev.id, scenario_id)
     _require_draft(rev)
     _require_lock(rev, data.lock_version)
-    await check_extra_tags(db, data.extra_tags)
     changes = data.model_dump(
         exclude_unset=True, exclude={"actor_email", "lock_version", "position"}
     )

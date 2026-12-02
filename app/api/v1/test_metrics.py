@@ -4,21 +4,25 @@ import logging
 import uuid
 from typing import Annotated
 
+import httpx
 from fastapi import APIRouter, HTTPException, Query, status
 from pydantic import BaseModel
 from datetime import datetime, timezone
 
+from app.config import settings
 from app.deps import DbDep
 from app.messaging.producers.quality_gate import emit_quality_gate_completed
-from app.models.test_metrics import TestSuite, TestExecution, TestRun, FlakyScenario
+from app.models.test_metrics import RevisionResultEnum, TestSuite, TestExecution, TestRun, FlakyScenario
 from app.schemas.test_metrics import NrtDetailsObject, TestExecutionCreate, TestExecutionOut, FlakyScenarioIn, FlakyScenarioOut
 from app.schemas.test_metrics import TestSuiteOut, TestSuiteCreate, TestRunCreate, TestRunOut, NrtListObject, UpdateNrtsObject, NrtWithLatestRunOut
-from app.schemas.test_metrics import PendingRunsOut
+from app.schemas.test_metrics import PendingRunsOut, TicketStatusRefreshOut
 from app.schemas.quality_gate import QualityGateScenarioOut
 from app.services import quality_gate as quality_gate_svc
+from app.services import nrt_ticket_status as nrt_ticket_status_svc
 from app.services import test_metrics as test_metrics_svc
 from app.services.test_lifecycle import nrt as tl_nrt_svc
 from app.schemas.common import PaginatedResponse
+from app.services.jira import JiraClient
 
 
 router = APIRouter()
@@ -155,9 +159,21 @@ async def get_nrts(db: DbDep, test_object: Annotated[str| None, Query()] = None,
     origin: Annotated[str | None, Query()] = None,
     page: Annotated[int, Query(ge=1)] = 1,
     page_size: Annotated[int, Query(ge=1, le=100)] = 50,
+    revision_result: Annotated[RevisionResultEnum | None, Query()] = None,
+    ticket_status: Annotated[str | None, Query()] = None,
+    with_tickets: Annotated[bool, Query()] = False,
     ):
     try:
-        nrts, total = await test_metrics_svc.get_nrts(db, test_object, origin, page, page_size)
+        nrts, total = await test_metrics_svc.get_nrts(
+            db,
+            test_object,
+            origin,
+            page,
+            page_size,
+            revision_result=revision_result,
+            ticket_status=ticket_status,
+            with_tickets=with_tickets,
+        )
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -185,6 +201,21 @@ async def get_nrt_by_id(db: DbDep, id: str ):
             detail="NRT not found",
         )
     return nrt
+
+@router.post("/nrts/ticket-status/refresh", response_model=TicketStatusRefreshOut)
+async def refresh_ticket_status(db: DbDep) -> TicketStatusRefreshOut:
+    """Align the stored Jira status of the tickets linked to the listed runs with Jira."""
+    if not (settings.jira_base_url and settings.jira_email and settings.jira_api_token):
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Jira not configured")
+    try:
+        result = await nrt_ticket_status_svc.refresh_ticket_statuses(db, JiraClient())
+    except httpx.HTTPError as exc:
+        logger.exception("nrt_ticket_status_refresh_failed")
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY, detail="Jira request failed"
+        ) from exc
+    return TicketStatusRefreshOut(**result)
+
 
 @router.put("/nrts/update", response_model=UpdateNrtsObject)
 async def update_nrt(

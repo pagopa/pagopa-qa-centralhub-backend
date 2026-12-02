@@ -2,7 +2,7 @@ from datetime import date, datetime, timedelta, timezone
 from uuid import UUID
 
 import structlog
-from sqlalchemy import func, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import DatabaseError, DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -103,7 +103,16 @@ def _list_window_start() -> datetime:
     return datetime.now(timezone.utc) - timedelta(days=NRT_LIST_WINDOW_DAYS)
 
 
-async def get_nrts(db: AsyncSession, test_object: str | None, origin: str | None, page:int = 1, size:int = 20) -> list[NrtListObject]:
+async def get_nrts(
+    db: AsyncSession,
+    test_object: str | None,
+    origin: str | None,
+    page: int = 1,
+    size: int = 20,
+    revision_result: RevisionResultEnum | None = None,
+    ticket_status: str | None = None,
+    with_tickets: bool = False,
+) -> tuple[list[NrtListObject], int]:
     try:
         stmt = (
             select(TestRun, TestSuite)
@@ -128,6 +137,29 @@ async def get_nrts(db: AsyncSession, test_object: str | None, origin: str | None
         else:
             count_stmt = count_stmt.where(TestRun.test_origin.not_in(("TAS", "QG")))
             stmt = stmt.where(TestRun.test_origin.not_in(("TAS", "QG")))
+
+        if revision_result is not None:
+            count_stmt = count_stmt.where(TestRun.revision_result == revision_result)
+            stmt = stmt.where(TestRun.revision_result == revision_result)
+
+        if with_tickets:
+            # Runs linked to at least one ticket, whatever its status.
+            is_linked = or_(
+                func.length(func.trim(func.coalesce(TestRun.product_issue, ""))) > 0,
+                func.length(func.trim(func.coalesce(TestRun.qa_issue, ""))) > 0,
+            )
+            count_stmt = count_stmt.where(is_linked)
+            stmt = stmt.where(is_linked)
+
+        if ticket_status:
+            # A run matches when at least one of its two tickets has the status.
+            wanted = ticket_status.strip().lower()
+            has_status = or_(
+                func.lower(TestRun.product_issue_status) == wanted,
+                func.lower(TestRun.qa_issue_status) == wanted,
+            )
+            count_stmt = count_stmt.where(has_status)
+            stmt = stmt.where(has_status)
 
         total: int = await db.scalar(count_stmt) or 0
         if total == 0:

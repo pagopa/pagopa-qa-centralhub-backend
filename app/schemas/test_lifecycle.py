@@ -18,6 +18,7 @@ from app.models.test_lifecycle import (
     TlRevisionStatus,
     TlScenarioKind,
 )
+from app.services.test_lifecycle.repo_path import validate_repo_path
 
 SCOPE_CODE_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9]{1,19}$")
 
@@ -61,6 +62,27 @@ def _check_epic_key(value: str | None) -> str | None:
     return value
 
 
+_REFERENCE_ENVS = ("DEV", "UAT", "PROD", "ALL")
+
+
+def _check_reference_env(value: str | None) -> str | None:
+    if value is None:
+        return None
+    value = value.strip().upper()
+    if not value:
+        return None
+    if value not in _REFERENCE_ENVS:
+        raise ValueError("Ambiente di riferimento non valido: DEV, UAT, PROD o ALL")
+    return value
+
+
+def _check_test_object(value: str | None) -> str | None:
+    if value is None:
+        return None
+    value = value.strip()
+    return value or None
+
+
 def _check_component(value: str | None) -> str | None:
     if value is None:
         return None
@@ -78,10 +100,13 @@ class TlScopeCreate(BaseModel):
     owner_team: str | None = None
     jira_qa_epic_key: str | None = None
     jira_component: str | None = None
+    # name of the component under test the scope is linked to (one of the candidates)
+    test_object: str | None = None
 
     _validate_code = field_validator("code")(_check_scope_code)
     _validate_epic = field_validator("jira_qa_epic_key")(_check_epic_key)
     _validate_component = field_validator("jira_component")(_check_component)
+    _validate_test_object = field_validator("test_object")(_check_test_object)
 
 
 class TlScopeUpdate(BaseModel):
@@ -92,9 +117,11 @@ class TlScopeUpdate(BaseModel):
     owner_team: str | None = None
     jira_qa_epic_key: str | None = None
     jira_component: str | None = None
+    test_object: str | None = None
 
     _validate_epic = field_validator("jira_qa_epic_key")(_check_epic_key)
     _validate_component = field_validator("jira_component")(_check_component)
+    _validate_test_object = field_validator("test_object")(_check_test_object)
 
     @field_validator("code")
     @classmethod
@@ -109,6 +136,54 @@ class TlScopeUpdate(BaseModel):
         return value
 
 
+class TlTestObjectOut(BaseModel):
+    """A component under test: `id` is None while no scope or requirement uses it yet."""
+
+    id: uuid.UUID | None = None
+    name: str
+    scope_count: int = 0
+    reference_env: str | None = None
+
+
+class TlTestObjectPatch(BaseModel):
+    """Only the fields sent are changed. `name` must be a candidate; if a test object with that
+    name already exists the two are merged."""
+
+    reference_env: str | None = None
+    name: str | None = None
+
+    _validate_env = field_validator("reference_env")(_check_reference_env)
+
+
+class TlMoveRequest(BaseModel):
+    """Move features to another scope; they take its code, number and scenario tags."""
+
+    feature_ids: list[uuid.UUID] = Field(min_length=1, max_length=200)
+    target_scope_id: uuid.UUID
+    actor_email: str
+
+
+class TlMoveItem(BaseModel):
+    feature_id: uuid.UUID
+    old_code: str
+    new_code: str
+    old_scope_code: str
+    new_scope_code: str
+
+
+class TlMoveResult(BaseModel):
+    moved: list[TlMoveItem] = []
+    skipped: list[uuid.UUID] = []
+    # set when the migration pull requests could not be refreshed (the move itself is done)
+    alignment_error: str | None = None
+
+
+class TlBlockedFeature(BaseModel):
+    feature_id: uuid.UUID
+    code: str
+    reasons: list[str]
+
+
 class TlScopeOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -120,11 +195,18 @@ class TlScopeOut(BaseModel):
     owner_team: str | None = None
     jira_qa_epic_key: str | None = None
     jira_component: str | None = None
+    test_object_id: uuid.UUID | None = None
+    # name of the linked test object (filled by the service)
+    test_object: str | None = None
     next_feature_number: int
     created_at: datetime
     updated_at: datetime
+    # set on a code rename when the migration pull requests could not be refreshed
+    alignment_error: str | None = None
     feature_count: int = 0
+    # by status shown (draft, in_review, designed, implemented); `running_count` is a badge
     status_counts: dict[str, int] = {}
+    running_count: int = 0
     nrt_pass_rate: float | None = None
     deletable: bool = True
 
@@ -207,13 +289,26 @@ def _check_url(value: str | None) -> str | None:
 _EXTRA_TAG_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,49}$")
 
 
+_IDENTITY_NAME_RE = re.compile(r"^[A-Z0-9]+_\d{3}(_\d{2})?$")
+_POLARITY_NAMES = ("positive", "negative", "positivo", "negativo")
+TestType = Literal["integration", "e2e", "api"]
+
+
 def _check_extra_tags(value: list[str] | None) -> list[str] | None:
-    """Solo il formato: l'appartenenza ai tag di categoria la verifica il servizio."""
+    """Format only, plus the names that never belong here: polarity has its own field and the
+    identity tags are generated. Status, flaky and custom tags are all accepted (the standard
+    is enforced when the feature is sent to review, not when saving)."""
     if value is None:
         return None
     bad = [t for t in value if not _EXTRA_TAG_RE.match(t)]
     if bad:
         raise ValueError(f"Tag non validi: {', '.join(bad)} (senza @, lettere, numeri, _ e -)")
+    reserved = [t for t in value if t in _POLARITY_NAMES or _IDENTITY_NAME_RE.match(t)]
+    if reserved:
+        raise ValueError(
+            f"Tag riservati: {', '.join(reserved)} "
+            "(la polarità e l'identità non sono tag aggiuntivi)"
+        )
     return list(dict.fromkeys(value))
 
 
@@ -236,6 +331,7 @@ class TlFeatureCreate(BaseModel):
     scope_id: uuid.UUID
     title: str
     design_owner_id: uuid.UUID | None = None
+    test_type: TestType | None = None
     actor_email: str
 
     _v_title = field_validator("title")(_feature_title)
@@ -248,10 +344,17 @@ class TlFeatureUpdate(BaseModel):
     jira_design_key: str | None = None
     jira_impl_key: str | None = None
     jira_qa_epic_key: str | None = None
+    test_type: TestType | None = None
     migration_note: str | None = Field(default=None, max_length=20000)
+    target_path: str | None = None
     actor_email: str
 
     _validate_epic = field_validator("jira_qa_epic_key")(_check_epic_key)
+
+    @field_validator("target_path")
+    @classmethod
+    def _v_target_path(cls, value: str | None) -> str | None:
+        return None if value is None else validate_repo_path(value)
 
     @field_validator("jira_design_key")
     @classmethod
@@ -379,6 +482,7 @@ class TlRevisionOut(BaseModel):
     pr_url: str | None = None
     pr_state: Literal["open", "merged", "closed"] | None = None
     pr_error: str | None = None
+    work_branch: str | None = None
     base_stale: bool = False
     merged_commit_sha: str | None = None
     created_at: datetime
@@ -393,11 +497,16 @@ class TlFeatureListItem(BaseModel):
     number: int
     title: str | None = None
     status: TlFeatureStatus
+    # what the feature is shown as (the open change's phase) and whether NRT runs it (a badge)
+    display_status: TlFeatureStatus
+    is_running: bool = False
     scope_id: uuid.UUID
     scope_code: str
+    scope_name: str | None = None
     design_owner_id: uuid.UUID | None = None
     reviewer_id: uuid.UUID | None = None
     impl_owner_id: uuid.UUID | None = None
+    test_type: str | None = None
     scenario_count: int = 0
     updated_at: datetime
     deletable: bool = True
@@ -411,6 +520,23 @@ class TlJiraLink(BaseModel):
     category: Literal["new", "indeterminate", "done"] | None = None
     url: str | None = None
     verified: bool = False
+
+
+class TlTagCleanupRow(BaseModel):
+    """A scenario that carries test-type tags (they belong to the file)."""
+
+    scenario_tag: str
+    tags: list[str]
+
+
+class TlTagCleanup(BaseModel):
+    rows: list[TlTagCleanupRow] = []
+    proposed_test_type: TestType | None = None
+    conflict: str | None = None
+
+
+class TlTagCleanupApply(BaseModel):
+    actor_email: str
 
 
 class TlJiraHistoryRow(BaseModel):
@@ -429,11 +555,15 @@ class TlFeatureDetail(BaseModel):
     code: str
     number: int
     status: TlFeatureStatus
+    display_status: TlFeatureStatus
+    is_running: bool = False
     scope_id: uuid.UUID
     scope_code: str
+    scope_name: str | None = None
     design_owner_id: uuid.UUID | None = None
     reviewer_id: uuid.UUID | None = None
     impl_owner_id: uuid.UUID | None = None
+    test_type: str | None = None
     jira_design_key: str | None = None
     jira_impl_key: str | None = None
     created_by: str
@@ -443,6 +573,8 @@ class TlFeatureDetail(BaseModel):
     published_revision: TlRevisionOut | None = None
     transitions: list[TlTransitionOut] = []
     git_path: str | None = None
+    target_path: str | None = None
+    file_path: str | None = None
     open_issues: int = 0
     jira: list[TlJiraLink] = []
     jira_history: list[TlJiraHistoryRow] = []
@@ -471,6 +603,8 @@ class TlTransitionRequest(BaseModel):
     action: TlTransitionAction
     actor_email: str
     note: str | None = None
+    # only for `reopen`: name of the working branch opened for the changes (default generated)
+    branch_name: str | None = None
 
     @field_validator("note")
     @classmethod
@@ -482,6 +616,38 @@ class TlTransitionRequest(BaseModel):
 
 
 class TlPrRequest(BaseModel):
+    actor_email: str
+
+
+BranchSyncState = Literal[
+    "no_branch",
+    "branch_missing",
+    "file_missing",
+    "in_sync",
+    "hub_ahead",
+    "repo_ahead",
+    "diverged",
+    "unreachable",
+    "not_configured",
+]
+
+
+class TlBranchSync(BaseModel):
+    """Comparison of a draft with its working branch in the central repository."""
+
+    branch: str | None = None
+    state: BranchSyncState
+    hub_unsynced: bool = False
+    repo_changed: bool = False
+    compare_url: str | None = None
+
+
+class TlBranchPush(BaseModel):
+    actor_email: str
+    overwrite: bool = False
+
+
+class TlBranchPull(BaseModel):
     actor_email: str
 
 
@@ -611,6 +777,28 @@ class TlIssueOut(BaseModel):
     feature_title: str | None = None
 
 
+class TlAdoptRequest(BaseModel):
+    actor_email: str
+    scope_code: str | None = None
+
+
+class TlAdoptOut(BaseModel):
+    feature_id: uuid.UUID
+    code: str
+    alignment_pending: bool
+    pr_url: str | None = None
+    pr_error: str | None = None
+
+
+class TlIssueActor(BaseModel):
+    actor_email: str
+
+
+class TlRestoreHeaderOut(BaseModel):
+    pr_url: str | None = None
+    pr_error: str | None = None
+
+
 class TlIssueUpdate(BaseModel):
     status: Literal["acknowledged", "resolved"]
     actor_email: str
@@ -681,6 +869,10 @@ class TlRebaseApply(BaseModel):
 
 class TlJiraActorRequest(BaseModel):
     actor_email: str
+    # Epic QA for a task creation when the feature and its scope have none (saved on the feature)
+    epic_key: str | None = Field(default=None, max_length=32)
+
+    _validate_epic = field_validator("epic_key")(_check_epic_key)
 
 
 
@@ -790,6 +982,62 @@ class TlImportGitRequest(BaseModel):
     url: str = Field(max_length=2000)
 
 
+UPLOAD_MAX_CHARS = 1_048_576
+
+
+class TlImportFileSource(BaseModel):
+    """Where a feature file comes from: uploaded by the browser or a GitHub blob link."""
+
+    source: Literal["upload", "git"]
+    filename: str | None = Field(default=None, max_length=255)
+    content: str | None = Field(default=None, max_length=UPLOAD_MAX_CHARS)
+    url: str | None = Field(default=None, max_length=2000)
+
+    @model_validator(mode="after")
+    def _v_source(self) -> TlImportFileSource:
+        if self.source == "upload":
+            if not self.content:
+                raise ValueError("Manca il contenuto del file")
+            if not (self.filename or "").lower().endswith(".feature"):
+                raise ValueError("Serve un file .feature")
+        elif not (self.url or "").strip():
+            raise ValueError("Manca il link al file su GitHub")
+        return self
+
+
+class TlImportPreviewRequest(TlImportFileSource):
+    scope_id: uuid.UUID
+    actor_email: str
+
+
+class TlExistingFeatureRef(BaseModel):
+    id: uuid.UUID
+    code: str
+
+
+class TlImportPreview(BaseModel):
+    title: str
+    test_type: str | None = None
+    scenarios: list[str] = []
+    ignored_tags: list[str] = []
+    has_header: bool = False
+    source_path: str | None = None
+    existing_feature: TlExistingFeatureRef | None = None
+
+
+class TlFeatureImportCreate(TlFeatureCreate, TlImportFileSource):
+    target_path: str | None = None
+
+    @field_validator("target_path")
+    @classmethod
+    def _v_target_path(cls, value: str | None) -> str | None:
+        return None if value is None or not value.strip() else validate_repo_path(value)
+
+
+class TlPathCheck(BaseModel):
+    exists_on_base: bool
+
+
 class TlImportGitResult(BaseModel):
     feature: TlFeatureDetail
     ignored_tags: list[str] = []
@@ -843,3 +1091,260 @@ class TlJiraDeleteResult(BaseModel):
 class TlDeleteResult(BaseModel):
     deleted_features: int
     jira_results: list[TlJiraDeleteResult]
+
+
+# ── Requirements traceability ─────────────────────────────────────────────────
+
+RequirementKindLit = Literal["brd", "srs"]
+RequirementImportanceLit = Literal["must", "should", "could", "wont"]
+
+
+class TlRequirementCreate(BaseModel):
+    kind: RequirementKindLit
+    code: str
+    title: str
+    description: str = ""
+    notes: str = ""
+    importance: RequirementImportanceLit = "should"
+    req_type: Literal["F", "NF"] | None = None
+    jira_issue: str | None = None
+
+    @field_validator("title")
+    @classmethod
+    def _title(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("Il titolo non può essere vuoto")
+        return value[:500]
+
+
+class TlRequirementUpdate(BaseModel):
+    code: str | None = None
+    title: str | None = None
+    description: str | None = None
+    notes: str | None = None
+    importance: RequirementImportanceLit | None = None
+    req_type: Literal["F", "NF"] | None = None
+    jira_issue: str | None = None
+
+    @field_validator("title")
+    @classmethod
+    def _title(cls, value: str | None) -> str | None:
+        if value is None:
+            raise ValueError("Il titolo non può essere nullo")
+        value = value.strip()
+        if not value:
+            raise ValueError("Il titolo non può essere vuoto")
+        return value[:500]
+
+
+class TlRequirementLinkSet(BaseModel):
+    ids: list[uuid.UUID]
+
+
+class TlWaive(BaseModel):
+    testable: bool
+    reason: str | None = None
+
+
+class TlRequirementOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    test_object_id: uuid.UUID
+    document_id: uuid.UUID | None = None
+    kind: RequirementKindLit
+    code: str
+    # the initiative the code belongs to (`PFM-1`); None for a non-standard imported id
+    initiative: str | None = None
+    doc_ref: str | None = None
+    title: str
+    description: str
+    notes: str
+    importance: RequirementImportanceLit
+    req_type: str | None = None
+    jira_issue: str | None = None
+    origin: Literal["document", "manual"]
+    doc_state: Literal["in_sync", "changed", "missing_in_document"] | None = None
+    testable: bool
+    waiver_reason: str | None = None
+    review_needed: bool
+    nonstandard_code: bool = False
+    brd_ids: list[uuid.UUID] = []
+    srs_ids: list[uuid.UUID] = []
+
+
+_INITIATIVE_RE = re.compile(r"^[A-Za-z0-9]+-\d+$")
+
+
+def _check_initiative(value: str | None) -> str | None:
+    if value is None:
+        return None
+    value = value.strip()
+    if not value:
+        return None
+    if len(value) > 32 or not _INITIATIVE_RE.match(value):
+        raise ValueError("Iniziativa non valida: atteso un formato come PFM-1")
+    return value
+
+
+class TlDocumentCreate(BaseModel):
+    kind: Literal["brd", "srs"]
+    url: str
+    actor_email: str | None = None
+    initiative: str | None = None
+
+    _validate_initiative = field_validator("initiative")(_check_initiative)
+
+
+class TlSyncRequest(BaseModel):
+    actor_email: str | None = None
+    initiative: str | None = None
+
+    _validate_initiative = field_validator("initiative")(_check_initiative)
+
+
+class TlDocumentOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    test_object_id: uuid.UUID
+    kind: Literal["brd", "srs"]
+    # the initiative of the requirement ids in the document; known after the first sync
+    initiative: str | None = None
+    url: str
+    confluence_page_id: str | None = None
+    title: str | None = None
+    doc_version: int | None = None
+    last_synced_at: datetime | None = None
+    last_synced_by: str | None = None
+    requirement_count: int = 0
+
+
+class TlSyncDiff(BaseModel):
+    added: list[str] = []
+    changed: list[dict[str, Any]] = []
+    removed: list[str] = []
+
+
+class TlSyncOut(BaseModel):
+    id: uuid.UUID
+    test_object_id: uuid.UUID
+    document_id: uuid.UUID | None = None
+    actor: str
+    created_at: datetime
+    acknowledged_at: datetime | None = None
+    diff: TlSyncDiff
+    warnings: list[str] = []
+
+
+class TlLinkSuggestion(BaseModel):
+    srs_id: uuid.UUID
+    srs_code: str
+    brd_id: uuid.UUID
+    brd_code: str
+
+
+class TlTraceScenario(BaseModel):
+    scenario_id: uuid.UUID
+    scenario_tag: str
+    title: str
+    feature_id: uuid.UUID
+    feature_code: str
+    feature_title: str
+    feature_status: str
+    test_type: str | None = None
+    status_tag: str
+    flaky: bool = False
+    published: bool
+    # last result in the selected environment: PASSED | FAILED | BROKEN | None (not run)
+    result: str | None = None
+    run_id: uuid.UUID | None = None
+    run_at: datetime | None = None
+    allure_url: str | None = None
+    via_srs: str | None = None  # code of the SRS the scenario is tagged with (BRD rows only)
+    scope_code: str | None = None  # the scope holding the scenario (a test object has several)
+
+
+class TlTraceExternal(BaseModel):
+    name: str | None = None
+    status: str
+    run_id: uuid.UUID | None = None
+    run_at: datetime | None = None
+    allure_url: str | None = None
+
+
+class TlTraceResult(BaseModel):
+    state: Literal["green", "amber", "red", "grey"]
+    satisfaction: float | None = None
+    passed: int = 0
+    total: int = 0
+    external: list[TlTraceExternal] = []
+
+
+class TlTraceRequirement(TlRequirementOut):
+    coverage: Literal["none", "planned", "hollow", "covered"] = "none"
+    # result state in each environment of the latest runs (green | amber | red | grey)
+    env_states: dict[str, str] = {}
+    test_types: list[str] = []
+    scenarios: list[TlTraceScenario] = []
+    result: TlTraceResult
+    srs_covered: int | None = None
+    srs_total: int | None = None
+    brd_codes: list[str] = []
+    srs_codes: list[str] = []
+
+
+class TlRadarFinding(BaseModel):
+    kind: str
+    code: str
+    requirement_id: uuid.UUID | None = None
+    message: str
+
+
+class TlImportanceCount(BaseModel):
+    total: int = 0
+    covered_green: int = 0
+
+
+class TlTraceCard(BaseModel):
+    """One card per test object."""
+
+    test_object_id: uuid.UUID
+    name: str
+    initiatives: list[str] = []
+    brd_count: int
+    srs_count: int
+    readiness: float | None = None
+    by_importance: dict[str, TlImportanceCount] = {}
+    test_types: dict[str, int] = {}
+    radar_count: int = 0
+    unacknowledged_sync: bool = False
+    env: str | None = None
+
+
+class TlContributingScope(BaseModel):
+    id: uuid.UUID
+    code: str
+    name: str
+
+
+class TlInitiativeSummary(BaseModel):
+    initiative: str
+    brd_count: int
+    srs_count: int
+    # share of the initiative's testable MUST requirements covered and green (None without MUST)
+    readiness: float | None = None
+    covered: int = 0  # testable requirements (BRD first) of the initiative that are covered
+    must_total: int = 0
+
+
+class TlTraceDetail(TlTraceCard):
+    reference_env: str | None = None
+    initiative_summaries: list[TlInitiativeSummary] = []
+    contributing_scopes: list[TlContributingScope] = []
+    environments_available: list[str] = []
+    documents: list[TlDocumentOut] = []
+    last_sync: TlSyncOut | None = None
+    requirements: list[TlTraceRequirement] = []
+    radar: list[TlRadarFinding] = []
