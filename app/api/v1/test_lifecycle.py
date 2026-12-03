@@ -67,6 +67,7 @@ from app.schemas.test_lifecycle import (
     TlScenarioOut,
     TlScenarioUpdate,
     TlScopeCreate,
+    TlScopeOrder,
     TlScopeOut,
     TlScopeUpdate,
     TlStepPhraseOut,
@@ -170,6 +171,15 @@ async def update_scope(scope_id: uuid.UUID, body: TlScopeUpdate, db: DbDep) -> T
     if old_code is not None and old_code != new_code:
         out.alignment_error = await _refresh_alignment(db, [(old_code, new_code)])
     return out
+
+
+@router.put("/scopes/order", response_model=list[TlScopeOut])
+async def reorder_scopes(body: TlScopeOrder, db: DbDep) -> list[TlScopeOut]:
+    """Order of the scope cards of an area, as left by drag & drop."""
+    try:
+        return await scopes_svc.reorder_scopes(db, body)
+    except scopes_svc.ScopeNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Ambito non trovato") from exc
 
 
 @router.get("/scopes/{scope_id}/free-feature-numbers", response_model=TlFreeNumbers)

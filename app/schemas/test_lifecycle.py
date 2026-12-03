@@ -136,6 +136,19 @@ class TlScopeCreate(BaseModel):
     _validate_test_object = field_validator("test_object")(_check_test_object)
 
 
+class TlScopeOrder(BaseModel):
+    """The scopes of an area in the order their cards are shown."""
+
+    scope_ids: list[uuid.UUID] = Field(min_length=1, max_length=500)
+
+    @field_validator("scope_ids")
+    @classmethod
+    def _no_duplicates(cls, value: list[uuid.UUID]) -> list[uuid.UUID]:
+        if len(set(value)) != len(value):
+            raise ValueError("Ambito ripetuto nell'ordine")
+        return value
+
+
 class TlScopeUpdate(BaseModel):
     code: str | None = None
     name: str | None = None
@@ -228,6 +241,7 @@ class TlScopeOut(BaseModel):
     # name of the linked test object (filled by the service)
     test_object: str | None = None
     next_feature_number: int
+    position: int | None = None
     created_at: datetime
     updated_at: datetime
     # set on a code rename when the migration pull requests could not be refreshed
