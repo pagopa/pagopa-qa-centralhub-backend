@@ -193,3 +193,30 @@ async def test_an_empty_team_owner_is_the_area(client, cleanup):
     assert (await client.patch(url, json={"area": "Core"})).json()["owner_team"] == "Team Pagamenti"
     # cleared: back to the area
     assert (await client.patch(url, json={"owner_team": ""})).json()["owner_team"] == "Core"
+
+
+async def test_a_new_scope_card_goes_after_the_others(client, cleanup):
+    first = (await _create(client, cleanup)).json()
+    second = (await _create(client, cleanup)).json()
+    assert second["position"] > first["position"]
+
+
+async def test_reorder_scopes_sets_the_order_of_the_cards(client, cleanup):
+    ids = [(await _create(client, cleanup, code=f"Z{i}" + _code())).json()["id"] for i in range(3)]
+    order = [ids[2], ids[0], ids[1]]
+    resp = await client.put("/api/v1/test-lifecycle/scopes/order", json={"scope_ids": order})
+    assert resp.status_code == 200, resp.text
+    listed = [r["id"] for r in resp.json() if r["id"] in ids]
+    assert listed == order
+    rows = (await client.get("/api/v1/test-lifecycle/scopes")).json()
+    listed = [r["id"] for r in rows if r["id"] in ids]
+    assert listed == order
+
+
+async def test_reorder_scopes_refuses_unknown_or_repeated_scopes(client, cleanup):
+    scope_id = (await _create(client, cleanup)).json()["id"]
+    url = "/api/v1/test-lifecycle/scopes/order"
+    resp = await client.put(url, json={"scope_ids": [scope_id, str(uuid.uuid4())]})
+    assert resp.status_code == 404
+    assert (await client.put(url, json={"scope_ids": [scope_id, scope_id]})).status_code == 422
+    assert (await client.put(url, json={"scope_ids": []})).status_code == 422
