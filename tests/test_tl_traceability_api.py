@@ -193,7 +193,7 @@ async def test_detail_lists_contributing_scopes(client, initiative):
     second = (
         await client.post(
             f"{BASE}/scopes",
-            json={
+            json={"area": "Core", 
                 "code": "K" + uuid.uuid4().hex[:7],
                 "name": "Second scope",
                 "test_object": initiative["test_object"]["name"],
@@ -266,7 +266,8 @@ async def test_the_cards_load_the_scenario_tag_map_once_not_once_per_test_object
     await _req(client, initiative, "brd", 1)
     second_scope = (
         await client.post(
-            f"{BASE}/scopes", json={"code": "Q" + uuid.uuid4().hex[:7], "name": "Two"}
+            f"{BASE}/scopes", json={
+                "area": "Core", "code": "Q" + uuid.uuid4().hex[:7], "name": "Two"}
         )
     ).json()
     second = await link_test_object(client, second_scope)

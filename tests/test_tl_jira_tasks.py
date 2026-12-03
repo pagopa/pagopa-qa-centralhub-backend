@@ -135,7 +135,9 @@ async def test_detail_exposes_jira_links_with_effective_epic(client, actor, jira
     code = "T" + uuid.uuid4().hex[:8]
     resp = await client.post(
         f"{BASE}/scopes",
-        json={"code": code, "name": "Con epic", "repo_folder": "f", "jira_qa_epic_key": "PQ-495"},
+        json={
+            "area": "Core",
+            "code": code, "name": "Con epic", "repo_folder": "f", "jira_qa_epic_key": "PQ-495"},
     )
     assert resp.status_code == 201, resp.text
     scope_ = resp.json()
@@ -180,20 +182,47 @@ async def test_refresh_updates_cache_and_event_only_on_change(client, scope, act
 async def test_scope_existing_epic_verified_on_save(client, cleanup_scopes, jira):
     code = "T" + uuid.uuid4().hex[:8]
     resp = await client.post(
-        f"{BASE}/scopes", json={"code": code, "name": "x", "jira_qa_epic_key": "PQ-404"}
+        f"{BASE}/scopes", json={
+            "area": "Core", "code": code, "name": "x", "jira_qa_epic_key": "PQ-404"}
     )
     assert resp.status_code == 422
     assert resp.json()["detail"]["code"] == "jira_issue_not_found"
     resp = await client.post(
-        f"{BASE}/scopes", json={"code": code, "name": "x", "jira_qa_epic_key": "PQ-495"}
+        f"{BASE}/scopes", json={
+            "area": "Core", "code": code, "name": "x", "jira_qa_epic_key": "PQ-495"}
     )
     assert resp.status_code == 201, resp.text
     cleanup_scopes.append(resp.json()["id"])
 
 
+@pytest.mark.parametrize(
+    ("key", "status", "code"),
+    [
+        ("PQ-404", 422, "jira_issue_not_found"),
+        ("PQ-12", 422, "jira_not_an_epic"),
+        ("PQ-832 [QA Epic] Gestione", 422, "jira_key_invalid"),
+    ],
+)
+async def test_verify_epic_refuses_what_cannot_be_saved(client, jira, key, status, code):
+    resp = await client.get(f"{BASE}/jira/epics/{key}")
+    assert resp.status_code == status, resp.text
+    assert resp.json()["detail"]["code"] == code
+    assert resp.json()["detail"]["message"]
+
+
+async def test_verify_epic_returns_the_link(client, jira):
+    resp = await client.get(f"{BASE}/jira/epics/pq-495")
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["key"] == "PQ-495"
+    assert body["verified"] is True
+    assert body["summary"] == "[QA Epic] FdR"
+    assert body["url"] == "https://jira.test/browse/PQ-495"
+
+
 async def test_scope_epic_not_an_epic_422(client, cleanup_scopes, jira):
     code = "T" + uuid.uuid4().hex[:8]
-    resp = await client.post(f"{BASE}/scopes", json={"code": code, "name": "x"})
+    resp = await client.post(f"{BASE}/scopes", json={"area": "Core", "code": code, "name": "x"})
     cleanup_scopes.append(resp.json()["id"])
     resp = await client.patch(
         f"{BASE}/scopes/{resp.json()['id']}", json={"jira_qa_epic_key": "PQ-12"}

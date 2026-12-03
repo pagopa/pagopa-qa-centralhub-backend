@@ -108,7 +108,7 @@ async def test_renaming_only_the_name_touches_no_feature(client, scope, actor):
 
 async def test_a_code_used_by_another_scope_is_still_a_conflict(client, scope, actor):
     other = (
-        await client.post(f"{BASE}/scopes", json={"code": _code(), "name": "Altro"})
+        await client.post(f"{BASE}/scopes", json={"area": "Core", "code": _code(), "name": "Altro"})
     ).json()
     try:
         resp = await _rename(client, scope["id"], code=other["code"].lower())
@@ -131,9 +131,10 @@ async def test_a_running_migration_refuses_the_rename(client, scope, actor):
 
 async def test_a_new_feature_skips_a_code_already_taken_by_a_kept_one(client, actor):
     code = _code()
-    resp = await client.post(f"{BASE}/scopes", json={"code": code, "name": "Nuovo"})
+    resp = await client.post(f"{BASE}/scopes", json={"area": "Core", "code": code, "name": "Nuovo"})
     new_scope = resp.json()
-    holder = (await client.post(f"{BASE}/scopes", json={"code": _code(), "name": "Altro"})).json()
+    holder = (await client.post(f"{BASE}/scopes", json={
+        "area": "Core", "code": _code(), "name": "Altro"})).json()
     try:
         async with TestSession() as s:  # a feature that kept its code when it was moved elsewhere
             s.add(

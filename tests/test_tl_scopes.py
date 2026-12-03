@@ -35,7 +35,7 @@ async def cleanup():
 async def _create(client, cleanup, code=None, **extra):
     resp = await client.post(
         "/api/v1/test-lifecycle/scopes",
-        json={"code": code or _code(), "name": "Ambito test", **extra},
+        json={"area": "Core", "code": code or _code(), "name": "Ambito test", **extra},
     )
     if resp.status_code == 201:
         cleanup.append(resp.json()["id"])
@@ -58,11 +58,11 @@ async def _add_feature(scope_id: str, status: TlFeatureStatus = TlFeatureStatus.
 
 async def test_create_scope_returns_201(client, cleanup):
     code = _code()
-    resp = await _create(client, cleanup, code, area="Pagamenti")
+    resp = await _create(client, cleanup, code, area="Touchpoint")
     assert resp.status_code == 201
     body = resp.json()
     assert body["code"] == code
-    assert body["area"] == "Pagamenti"
+    assert body["area"] == "Touchpoint"
     assert body["feature_count"] == 0
     assert body["status_counts"] == {
         "draft": 0, "in_review": 0, "designed": 0, "implemented": 0
@@ -159,3 +159,37 @@ async def test_scope_jira_fields_round_trip(client, cleanup):
 async def test_scope_epic_key_format(client, cleanup, bad):
     resp = await _create(client, cleanup, _code(), jira_qa_epic_key=bad)
     assert resp.status_code == 422
+
+
+async def test_area_is_required_and_limited_to_the_served_areas(client, cleanup):
+    resp = await client.post(
+        "/api/v1/test-lifecycle/scopes", json={"code": _code(), "name": "Senza area"}
+    )
+    assert resp.status_code == 422
+    for bad in ["", "Nodo"]:
+        assert (await _create(client, cleanup, area=bad)).status_code == 422
+    resp = await _create(client, cleanup, area=" touchpoint ")
+    assert resp.status_code == 201, resp.text
+    assert resp.json()["area"] == "Touchpoint"
+    scope_id = resp.json()["id"]
+    resp = await client.patch(f"/api/v1/test-lifecycle/scopes/{scope_id}", json={"area": None})
+    assert resp.status_code == 422
+    resp = await client.patch(f"/api/v1/test-lifecycle/scopes/{scope_id}", json={"area": "Altro"})
+    assert resp.status_code == 422
+
+
+async def test_an_empty_team_owner_is_the_area(client, cleanup):
+    resp = await _create(client, cleanup, area="Core", owner_team="  ")
+    assert resp.status_code == 201, resp.text
+    assert resp.json()["owner_team"] == "Core"
+    scope_id = resp.json()["id"]
+    url = f"/api/v1/test-lifecycle/scopes/{scope_id}"
+    # a team owner that follows the area keeps following it
+    resp = await client.patch(url, json={"area": "Touchpoint"})
+    assert resp.json()["owner_team"] == "Touchpoint"
+    # a different team is kept, also when the area changes
+    resp = await client.patch(url, json={"owner_team": "Team Pagamenti"})
+    assert resp.json()["owner_team"] == "Team Pagamenti"
+    assert (await client.patch(url, json={"area": "Core"})).json()["owner_team"] == "Team Pagamenti"
+    # cleared: back to the area
+    assert (await client.patch(url, json={"owner_team": ""})).json()["owner_team"] == "Core"
