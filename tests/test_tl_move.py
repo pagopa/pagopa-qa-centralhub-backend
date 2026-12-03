@@ -34,7 +34,8 @@ MOVE = f"{BASE}/features/move"
 async def target(client):
     code = "W" + uuid.uuid4().hex[:8]
     resp = await client.post(
-        f"{BASE}/scopes", json={"code": code, "name": "Destinazione", "repo_folder": "src/x"}
+        f"{BASE}/scopes", json={
+            "area": "Core", "code": code, "name": "Destinazione", "repo_folder": "src/x"}
     )
     assert resp.status_code == 201, resp.text
     data = resp.json()
@@ -225,7 +226,8 @@ async def test_an_unexpected_refresh_failure_never_fails_the_move(
 async def test_a_move_skips_a_code_already_held_by_another_feature(client, scope, actor, target):
     feat = await _feature(client, scope, actor)
     counter = (await _scope(client, target["id"]))["next_feature_number"]
-    other = (await client.post(f"{BASE}/scopes", json={"code": "O" + uuid.uuid4().hex[:8],
+    other = (await client.post(f"{BASE}/scopes", json={
+        "area": "Core", "code": "O" + uuid.uuid4().hex[:8],
                                                        "name": "Altro"})).json()
     try:
         async with TestSession() as s:

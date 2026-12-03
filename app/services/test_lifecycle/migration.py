@@ -35,6 +35,7 @@ from app.schemas.test_lifecycle import (
     TlMigrationScopeOut,
     TlMigrationSummary,
     TlMigrationTagOut,
+    normalize_area,
 )
 from app.services.test_lifecycle.advisory_lock import try_advisory_lock
 from app.services.test_lifecycle.branch_sync_rules import default_branch_name
@@ -881,7 +882,8 @@ async def _create_feature(
         scope = TlScope(
             code=scope_code,
             name=scope_code,
-            area=prop.get("area"),
+            area=normalize_area(prop.get("area")),
+            owner_team=normalize_area(prop.get("area")),
             repo_folder=prop.get("repo_folder"),
             next_feature_number=1,
         )

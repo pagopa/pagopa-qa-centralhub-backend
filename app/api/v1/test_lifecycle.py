@@ -5,7 +5,7 @@ import uuid
 from dataclasses import asdict
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, HTTPException, Query, status
+from fastapi import APIRouter, HTTPException, Path, Query, status
 from sqlalchemy import case, select
 
 from app.config import settings
@@ -19,6 +19,7 @@ from app.models.test_lifecycle import (
     TlStepPhrase,
 )
 from app.schemas.test_lifecycle import (
+    check_epic_key,
     TlAdoptOut,
     TlAdoptRequest,
     TlBranchPull,
@@ -919,6 +920,33 @@ async def search_jira_epics(q: str = "") -> list[TlJiraLink]:
         )
         for e in epics
     ]
+
+
+@router.get("/jira/epics/{key}", response_model=TlJiraLink)
+async def verify_jira_epic(key: Annotated[str, Path(max_length=64)]) -> TlJiraLink:
+    """Checks a QA Epic key before it is saved on a scope: 422 `jira_issue_not_found` or
+    `jira_not_an_epic` when certain; `verified=false` when Jira cannot be reached."""
+    try:
+        epic_key = check_epic_key(key.strip().upper())
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=422, detail={"code": "jira_key_invalid", "message": str(exc)}
+        ) from exc
+    try:
+        entry = await jira_tasks_svc.verify_key(epic_key or key, epic=True)
+    except Exception as exc:
+        raise _translate(exc) from exc
+    base = settings.jira_base_url.rstrip("/") if settings.jira_base_url else None
+    url = entry.get("url") or (f"{base}/browse/{epic_key}" if base else None)
+    return TlJiraLink(
+        role="qa_epic",
+        key=epic_key or key,
+        summary=entry.get("summary"),
+        status=entry.get("status"),
+        category=entry.get("category"),
+        url=url,
+        verified=bool(entry.get("verified")),
+    )
 
 
 @router.post("/features/{feature_id}/jira/refresh", response_model=TlFeatureDetail)

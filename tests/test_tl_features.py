@@ -47,7 +47,7 @@ async def scope(client, actor):
     code = "T" + uuid.uuid4().hex[:8]
     resp = await client.post(
         f"{BASE}/scopes",
-        json={"code": code, "name": "Ambito", "repo_folder": "features/ambito"},
+        json={"area": "Core", "code": code, "name": "Ambito", "repo_folder": "features/ambito"},
     )
     assert resp.status_code == 201
     data = resp.json()
@@ -380,7 +380,8 @@ async def test_jira_keys_format_validated(client, scope, actor):
 async def test_list_features_filters_by_scope_and_status(client, scope, actor):
     other = (
         await client.post(
-            f"{BASE}/scopes", json={"code": "O" + uuid.uuid4().hex[:8], "name": "Altro"}
+            f"{BASE}/scopes", json={
+                "area": "Core", "code": "O" + uuid.uuid4().hex[:8], "name": "Altro"}
         )
     ).json()
     try:

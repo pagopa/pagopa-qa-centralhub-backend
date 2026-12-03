@@ -469,7 +469,7 @@ async def test_tagged_scenarios_of_every_scope_of_the_test_object_trigger_a_revi
     second = (
         await client.post(
             f"{BASE}/scopes",
-            json={
+            json={"area": "Core",
                 "code": "S" + uuid.uuid4().hex[:7],
                 "name": "Second",
                 "repo_folder": "f/second",

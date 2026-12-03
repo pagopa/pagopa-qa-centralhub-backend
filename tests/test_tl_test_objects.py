@@ -70,7 +70,8 @@ async def _candidates(client) -> list[dict]:
 
 async def _scope(client, tag: str, suffix: str = "a", **extra):
     return await client.post(
-        f"{BASE}/scopes", json={"code": f"{tag}{suffix}", "name": f"Scope {suffix}", **extra}
+        f"{BASE}/scopes", json={
+            "area": "Core", "code": f"{tag}{suffix}", "name": f"Scope {suffix}", **extra}
     )
 
 

@@ -45,14 +45,16 @@ async def _moved_away(client, scope, actor, target):
 async def test_a_code_held_by_aliases_cannot_open_a_new_scope(client, scope, actor, target):
     await _moved_away(client, scope, actor, target)
     resp = await client.post(
-        f"{BASE}/scopes", json={"code": scope["code"], "name": "Riuso", "repo_folder": "src/y"}
+        f"{BASE}/scopes", json={
+            "area": "Core", "code": scope["code"], "name": "Riuso", "repo_folder": "src/y"}
     )
     assert resp.status_code == 409, resp.text
 
 
 async def test_a_code_held_by_aliases_cannot_be_a_rename_target(client, scope, actor, target):
     await _moved_away(client, scope, actor, target)
-    other = (await client.post(f"{BASE}/scopes", json={"code": _code(), "name": "Altro"})).json()
+    other = (await client.post(f"{BASE}/scopes", json={
+        "area": "Core", "code": _code(), "name": "Altro"})).json()
     try:
         resp = await client.patch(f"{BASE}/scopes/{other['id']}", json={"code": scope["code"]})
         assert resp.status_code == 409, resp.text
