@@ -129,6 +129,24 @@ async def test_create_link_payload():
     }
 
 
+async def test_set_parent_payload():
+    client, seen = _client(lambda r: httpx.Response(204))
+    await client.set_parent("PQ-900", "PQ-495")
+    assert seen[0].method == "PUT"
+    assert seen[0].url.path == "/rest/api/3/issue/PQ-900"
+    assert json.loads(seen[0].content) == {"fields": {"parent": {"key": "PQ-495"}}}
+
+
+async def test_issue_reads_its_parent():
+    data = _issue("PQ-900", itype="Task")
+    data["fields"]["parent"] = {"key": "PQ-495"}
+    client, seen = _client(lambda r: httpx.Response(200, json=data))
+    assert (await client.get_issue("PQ-900")).parent_key == "PQ-495"
+    assert "parent" in seen[0].url.params["fields"]
+    client, _ = _client(lambda r: httpx.Response(200, json=_issue("PQ-901")))
+    assert (await client.get_issue("PQ-901")).parent_key is None
+
+
 async def test_search_summary_prefix():
     issues = [
         _issue("PQ-5", summary="[FEAT_001_FdR3] Progettazione — Altro titolo"),

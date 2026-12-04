@@ -313,6 +313,44 @@ async def test_create_reuses_existing_task_found_by_jql(client, scope, actor, ji
     assert resp.status_code == 200, resp.text
     assert jira.created == []
     assert resp.json()["jira_design_key"] == "PQ-555"
+    # found without a parent: it goes under the Epic QA
+    assert jira.calls_of("set_parent") == [("set_parent", "PQ-555", "PQ-495")]
+    assert jira.issues["PQ-555"].parent_key == "PQ-495"
+
+
+async def test_reused_task_already_under_the_epic_is_left_alone(client, scope, actor, jira):
+    await _jira_scope(client, scope, jira)
+    feat = await _new_feature(client, scope, actor, title="Pagamento")
+    jira.add_issue("PQ-556", f"[{feat['code']}] Progettazione — Pagamento",
+                   issue_type="Progettazione Scenari e casi di test", parent_key="PQ-495")
+    assert (await _design(client, feat, actor)).status_code == 200
+    assert jira.calls_of("set_parent") == []
+
+
+async def test_reused_task_that_cannot_move_under_the_epic_warns(client, scope, actor, jira):
+    await _jira_scope(client, scope, jira)
+    feat = await _new_feature(client, scope, actor, title="Pagamento")
+    jira.add_issue("PQ-557", f"[{feat['code']}] Progettazione — Pagamento",
+                   issue_type="Progettazione Scenari e casi di test")
+    jira.fail_once("set_parent", 400, "parent not allowed")
+    resp = await _design(client, feat, actor)
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["jira_design_key"] == "PQ-557"
+    assert "non spostato sotto l'Epic PQ-495" in resp.json()["jira_warning"]
+
+
+async def test_no_relates_link_when_the_product_issue_is_the_epic(client, scope, actor, jira):
+    await _jira_scope(client, scope, jira)
+    feat = await _new_feature(client, scope, actor, title="Pagamento")
+    rev = feat["working_revision"]
+    await client.patch(
+        f"{BASE}/features/{feat['id']}/revisions/{rev['id']}",
+        json={"lock_version": rev["lock_version"], "product_issue_key": "PQ-495",
+              "actor_email": actor["email"]},
+    )
+    assert (await _design(client, feat, actor)).status_code == 200
+    assert jira.created[0]["parent_key"] == "PQ-495"
+    assert jira.links == []
 
 
 async def test_unknown_assignee_creates_unassigned_with_warning(client, scope, actor, jira):
