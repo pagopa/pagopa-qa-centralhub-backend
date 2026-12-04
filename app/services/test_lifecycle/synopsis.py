@@ -1,7 +1,7 @@
 """Sinossi della feature generata con Gemini, a partire dal testo dell'"Anteprima file".
 
-Regole portate da `docs/migrazione-generazione-sinossi.md` (pulizia del testo, limite lineare di
-parole, prompt, validazione, un secondo tentativo più stretto). La chiave Gemini è quella del
+Regole: pulizia del testo, limite lineare di parole, prompt, validazione, un secondo tentativo più
+stretto. La chiave Gemini è quella del
 backend (`GEMINI_API_KEY`): non esce mai dal server. Il testo non viene anonimizzato: finiscono
 nel prompt anche valori di tabella e docstring.
 """
