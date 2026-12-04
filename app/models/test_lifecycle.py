@@ -183,6 +183,8 @@ class TlScope(Base):
     next_feature_number: Mapped[int] = mapped_column(
         Integer, nullable=False, default=1, server_default="1"
     )
+    # order of the scope cards within their area, set by drag & drop (null: after the others)
+    position: Mapped[int | None] = mapped_column(Integer)
     created_at: Mapped[datetime] = _created_at()
     updated_at: Mapped[datetime] = _updated_at()
 

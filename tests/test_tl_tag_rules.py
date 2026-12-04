@@ -31,7 +31,9 @@ async def _patch_scenario(client, feat, sc, actor, payload, lock):
 async def _scope_in(client, folder):
     resp = await client.post(
         f"{BASE}/scopes",
-        json={"code": "R" + uuid.uuid4().hex[:8], "name": "Ambito", "repo_folder": folder},
+        json={
+            "area": "Core",
+            "code": "R" + uuid.uuid4().hex[:8], "name": "Ambito", "repo_folder": folder},
     )
     assert resp.status_code == 201, resp.text
     return resp.json()

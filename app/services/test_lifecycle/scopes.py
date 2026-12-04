@@ -2,12 +2,12 @@ from __future__ import annotations
 
 import uuid
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.test_lifecycle import TlFeature, TlFeatureStatus, TlScope
-from app.schemas.test_lifecycle import TlScopeCreate, TlScopeOut, TlScopeUpdate
+from app.schemas.test_lifecycle import TlScopeCreate, TlScopeOrder, TlScopeOut, TlScopeUpdate
 from app.services.test_lifecycle import history, jira_tasks, nrt, test_objects
 from app.services.test_lifecycle.advisory_lock import try_advisory_lock
 from app.services.test_lifecycle.alias_guard import code_held_by_aliases
@@ -91,7 +91,8 @@ def to_out(
 
 
 async def list_scopes(db: AsyncSession) -> list[TlScopeOut]:
-    scopes = list((await db.execute(select(TlScope).order_by(func.lower(TlScope.code)))).scalars())
+    stmt = select(TlScope).order_by(TlScope.position.asc().nulls_last(), func.lower(TlScope.code))
+    scopes = list((await db.execute(stmt)).scalars())
     counts = await _counts(db)
     rates = await nrt.scope_pass_rates(db)
     blocked = await _blocked_scope_ids(db)
@@ -129,8 +130,12 @@ async def create_scope(db: AsyncSession, data: TlScopeCreate) -> TlScope:
     if await _code_taken(db, data.code) or await code_held_by_aliases(db, data.code):
         raise ScopeCodeConflictError(data.code)
     fields = data.model_dump(exclude={"test_object"})
+    fields["owner_team"] = data.owner_team or data.area  # empty: the team is the area
     if data.test_object:
         fields["test_object_id"] = (await test_objects.ensure(db, data.test_object)).id
+    # a new card goes after the existing ones
+    last = (await db.execute(select(func.max(TlScope.position)))).scalar_one_or_none()
+    fields["position"] = 0 if last is None else last + 1
     scope = TlScope(**fields)
     db.add(scope)
     try:
@@ -140,6 +145,16 @@ async def create_scope(db: AsyncSession, data: TlScopeCreate) -> TlScope:
         raise ScopeCodeConflictError(data.code) from exc
     await db.refresh(scope)
     return scope
+
+
+def _default_owner_team(scope: TlScope, changes: dict) -> None:
+    """An empty team owner is the area; one that followed the area keeps following it."""
+    area = changes.get("area") or scope.area
+    if "owner_team" in changes:
+        if not changes["owner_team"]:
+            changes["owner_team"] = area
+    elif "area" in changes and (not scope.owner_team or scope.owner_team == scope.area):
+        changes["owner_team"] = area
 
 
 async def update_scope(db: AsyncSession, scope_id: uuid.UUID, data: TlScopeUpdate) -> TlScope:
@@ -158,6 +173,7 @@ async def update_scope(db: AsyncSession, scope_id: uuid.UUID, data: TlScopeUpdat
     if scope is None:
         raise ScopeNotFoundError(str(scope_id))
     changes = data.model_dump(exclude_unset=True)
+    _default_owner_team(scope, changes)
     if "test_object" in changes:
         name = changes.pop("test_object")
         try:
@@ -247,3 +263,17 @@ async def _rename_code(db: AsyncSession, scope: TlScope, changes: dict) -> None:
         except IntegrityError as exc:
             await db.rollback()
             raise ScopeCodeConflictError(scope.code) from exc
+
+
+async def reorder_scopes(db: AsyncSession, data: TlScopeOrder) -> list[TlScopeOut]:
+    """Store the order of the given scopes (the cards of one area): first id, first card."""
+    found = set(
+        (await db.execute(select(TlScope.id).where(TlScope.id.in_(data.scope_ids)))).scalars()
+    )
+    missing = [str(i) for i in data.scope_ids if i not in found]
+    if missing:
+        raise ScopeNotFoundError(missing[0])
+    for position, scope_id in enumerate(data.scope_ids):
+        await db.execute(update(TlScope).where(TlScope.id == scope_id).values(position=position))
+    await db.commit()
+    return await list_scopes(db)

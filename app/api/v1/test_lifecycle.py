@@ -5,7 +5,7 @@ import uuid
 from dataclasses import asdict
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, HTTPException, Query, status
+from fastapi import APIRouter, HTTPException, Path, Query, status
 from sqlalchemy import case, select
 
 from app.config import settings
@@ -19,6 +19,7 @@ from app.models.test_lifecycle import (
     TlStepPhrase,
 )
 from app.schemas.test_lifecycle import (
+    check_epic_key,
     TlAdoptOut,
     TlAdoptRequest,
     TlBranchPull,
@@ -36,6 +37,7 @@ from app.schemas.test_lifecycle import (
     TlFeatureListItem,
     TlFeatureNrt,
     TlFeatureUpdate,
+    TlFreeNumbers,
     TlGherkinValidateOut,
     TlGherkinValidateRequest,
     TlGitStatusOut,
@@ -65,6 +67,7 @@ from app.schemas.test_lifecycle import (
     TlScenarioOut,
     TlScenarioUpdate,
     TlScopeCreate,
+    TlScopeOrder,
     TlScopeOut,
     TlScopeUpdate,
     TlStepPhraseOut,
@@ -170,6 +173,25 @@ async def update_scope(scope_id: uuid.UUID, body: TlScopeUpdate, db: DbDep) -> T
     if old_code is not None and old_code != new_code:
         out.alignment_error = await _refresh_alignment(db, [(old_code, new_code)])
     return out
+
+
+@router.put("/scopes/order", response_model=list[TlScopeOut])
+async def reorder_scopes(body: TlScopeOrder, db: DbDep) -> list[TlScopeOut]:
+    """Order of the scope cards of an area, as left by drag & drop."""
+    try:
+        return await scopes_svc.reorder_scopes(db, body)
+    except scopes_svc.ScopeNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Ambito non trovato") from exc
+
+
+@router.get("/scopes/{scope_id}/free-feature-numbers", response_model=TlFreeNumbers)
+async def scope_free_feature_numbers(scope_id: uuid.UUID, db: DbDep) -> TlFreeNumbers:
+    """Numbers a new feature of the scope can take: the gaps left by deleted features and the
+    next one in sequence."""
+    try:
+        return await features_svc.free_feature_numbers(db, scope_id)
+    except Exception as exc:
+        raise _translate(exc) from exc
 
 
 @router.get("/scopes/{scope_id}/delete-preview", response_model=TlDeletePreview)
@@ -308,6 +330,14 @@ def _translate(exc: Exception) -> HTTPException:
             detail={
                 "code": "jira_key_not_linked",
                 "message": f"Issue Jira non collegate: {', '.join(exc.keys)}",
+            },
+        )
+    if isinstance(exc, features_svc.NumberNotFreeError):
+        return HTTPException(
+            status_code=409,
+            detail={
+                "code": "number_not_free",
+                "message": f"Il numero {exc.number} non è più libero: scegline un altro.",
             },
         )
     if isinstance(exc, features_svc.FeatureNotFoundError):
@@ -554,8 +584,9 @@ async def list_features(
     scope_id: uuid.UUID | None = None,
     status: TlFeatureStatus | None = None,
     owner_id: uuid.UUID | None = None,
+    tags: str | None = None
 ) -> list[TlFeatureListItem]:
-    return await features_svc.list_features(db, scope_id, status, owner_id)
+    return await features_svc.list_features(db, scope_id, status, owner_id, tags)
 
 
 async def _refresh_alignment(db, pairs: list[tuple[str, str]]) -> str | None:
@@ -693,6 +724,16 @@ async def feature_path_check(
 async def list_category_tags(db: DbDep) -> list[str]:
     """Tag suggeriti per gli scenari (catalogo, tag base e tag in uso)."""
     return list(await category_tags(db))
+
+
+@router.get("/features/{feature_id}/free-scenario-numbers", response_model=TlFreeNumbers)
+async def feature_free_scenario_numbers(feature_id: uuid.UUID, db: DbDep) -> TlFreeNumbers:
+    """Numbers a new scenario of the feature can take: the gaps left by scenarios removed from
+    the only draft they lived in and the next one in sequence."""
+    try:
+        return await features_svc.free_scenario_numbers(db, feature_id)
+    except Exception as exc:
+        raise _translate(exc) from exc
 
 
 @router.get("/features/{feature_id}/nrt", response_model=TlFeatureNrt)
@@ -891,6 +932,33 @@ async def search_jira_epics(q: str = "") -> list[TlJiraLink]:
         )
         for e in epics
     ]
+
+
+@router.get("/jira/epics/{key}", response_model=TlJiraLink)
+async def verify_jira_epic(key: Annotated[str, Path(max_length=64)]) -> TlJiraLink:
+    """Checks a QA Epic key before it is saved on a scope: 422 `jira_issue_not_found` or
+    `jira_not_an_epic` when certain; `verified=false` when Jira cannot be reached."""
+    try:
+        epic_key = check_epic_key(key.strip().upper())
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=422, detail={"code": "jira_key_invalid", "message": str(exc)}
+        ) from exc
+    try:
+        entry = await jira_tasks_svc.verify_key(epic_key or key, epic=True)
+    except Exception as exc:
+        raise _translate(exc) from exc
+    base = settings.jira_base_url.rstrip("/") if settings.jira_base_url else None
+    url = entry.get("url") or (f"{base}/browse/{epic_key}" if base else None)
+    return TlJiraLink(
+        role="qa_epic",
+        key=epic_key or key,
+        summary=entry.get("summary"),
+        status=entry.get("status"),
+        category=entry.get("category"),
+        url=url,
+        verified=bool(entry.get("verified")),
+    )
 
 
 @router.post("/features/{feature_id}/jira/refresh", response_model=TlFeatureDetail)

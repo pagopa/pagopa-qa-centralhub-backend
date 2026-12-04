@@ -51,7 +51,7 @@ def normalize_jira_key(value: str | None) -> str | None:
     return match.group(1).upper() if match else value
 
 
-def _check_epic_key(value: str | None) -> str | None:
+def check_epic_key(value: str | None) -> str | None:
     """Epic QA: chiave del progetto Jira dei task QA (es. PQ-495)."""
     if value is None:
         return None
@@ -60,6 +60,30 @@ def _check_epic_key(value: str | None) -> str | None:
     if not re.fullmatch(rf"{project}-\d+", value):
         raise ValueError(f"Epic QA non valida: atteso {settings.tl_jira_project}-<numero>")
     return value
+
+
+# The areas the QA team serves; a scope belongs to exactly one of them.
+SCOPE_AREAS = ("Core", "Touchpoint")
+
+
+def normalize_area(value: str | None) -> str | None:
+    """The canonical area matching `value` (case and spaces ignored), else None."""
+    wanted = (value or "").strip().lower()
+    return next((a for a in SCOPE_AREAS if a.lower() == wanted), None)
+
+
+def _check_area(value: str | None) -> str:
+    area = normalize_area(value)
+    if area is None:
+        raise ValueError(f"Area non valida: scegli tra {' e '.join(SCOPE_AREAS)}")
+    return area
+
+
+def _check_owner_team(value: str | None) -> str | None:
+    value = (value or "").strip()
+    if len(value) > 255:
+        raise ValueError("Il team owner non può superare 255 caratteri")
+    return value or None
 
 
 _REFERENCE_ENVS = ("DEV", "UAT", "PROD", "ALL")
@@ -95,8 +119,9 @@ def _check_component(value: str | None) -> str | None:
 class TlScopeCreate(BaseModel):
     code: str
     name: str
-    area: str | None = None
+    area: str  # one of SCOPE_AREAS
     repo_folder: str | None = None
+    # only when the team differs from the area; empty = the area itself (set by the service)
     owner_team: str | None = None
     jira_qa_epic_key: str | None = None
     jira_component: str | None = None
@@ -104,22 +129,39 @@ class TlScopeCreate(BaseModel):
     test_object: str | None = None
 
     _validate_code = field_validator("code")(_check_scope_code)
-    _validate_epic = field_validator("jira_qa_epic_key")(_check_epic_key)
+    _validate_area = field_validator("area")(_check_area)
+    _validate_owner_team = field_validator("owner_team")(_check_owner_team)
+    _validate_epic = field_validator("jira_qa_epic_key")(check_epic_key)
     _validate_component = field_validator("jira_component")(_check_component)
     _validate_test_object = field_validator("test_object")(_check_test_object)
+
+
+class TlScopeOrder(BaseModel):
+    """The scopes of an area in the order their cards are shown."""
+
+    scope_ids: list[uuid.UUID] = Field(min_length=1, max_length=500)
+
+    @field_validator("scope_ids")
+    @classmethod
+    def _no_duplicates(cls, value: list[uuid.UUID]) -> list[uuid.UUID]:
+        if len(set(value)) != len(value):
+            raise ValueError("Ambito ripetuto nell'ordine")
+        return value
 
 
 class TlScopeUpdate(BaseModel):
     code: str | None = None
     name: str | None = None
-    area: str | None = None
+    area: str | None = None  # when sent, one of SCOPE_AREAS (it cannot be cleared)
     repo_folder: str | None = None
     owner_team: str | None = None
     jira_qa_epic_key: str | None = None
     jira_component: str | None = None
     test_object: str | None = None
 
-    _validate_epic = field_validator("jira_qa_epic_key")(_check_epic_key)
+    _validate_area = field_validator("area")(_check_area)
+    _validate_owner_team = field_validator("owner_team")(_check_owner_team)
+    _validate_epic = field_validator("jira_qa_epic_key")(check_epic_key)
     _validate_component = field_validator("jira_component")(_check_component)
     _validate_test_object = field_validator("test_object")(_check_test_object)
 
@@ -199,6 +241,7 @@ class TlScopeOut(BaseModel):
     # name of the linked test object (filled by the service)
     test_object: str | None = None
     next_feature_number: int
+    position: int | None = None
     created_at: datetime
     updated_at: datetime
     # set on a code rename when the migration pull requests could not be refreshed
@@ -332,9 +375,18 @@ class TlFeatureCreate(BaseModel):
     title: str
     design_owner_id: uuid.UUID | None = None
     test_type: TestType | None = None
+    # a free number of the scope (a gap) or the next one; None = next in sequence
+    number: int | None = Field(default=None, ge=1)
     actor_email: str
 
     _v_title = field_validator("title")(_feature_title)
+
+
+class TlFreeNumbers(BaseModel):
+    """Numbers that can be given to a new feature (of a scope) or scenario (of a feature)."""
+
+    free: list[int]  # gaps left by deletions, ascending
+    next: int  # the next number in sequence
 
 
 class TlFeatureUpdate(BaseModel):
@@ -349,7 +401,7 @@ class TlFeatureUpdate(BaseModel):
     target_path: str | None = None
     actor_email: str
 
-    _validate_epic = field_validator("jira_qa_epic_key")(_check_epic_key)
+    _validate_epic = field_validator("jira_qa_epic_key")(check_epic_key)
 
     @field_validator("target_path")
     @classmethod
@@ -407,6 +459,8 @@ class TlScenarioCreate(BaseModel):
     title: str
     kind: TlScenarioKind = TlScenarioKind.SCENARIO
     polarity: TlPolarity = TlPolarity.POSITIVO
+    # a free number of the feature (a gap) or the next one; None = next in sequence
+    number: int | None = Field(default=None, ge=1)
 
     _v_title = field_validator("title")(_scenario_title)
 
@@ -872,7 +926,7 @@ class TlJiraActorRequest(BaseModel):
     # Epic QA for a task creation when the feature and its scope have none (saved on the feature)
     epic_key: str | None = Field(default=None, max_length=32)
 
-    _validate_epic = field_validator("epic_key")(_check_epic_key)
+    _validate_epic = field_validator("epic_key")(check_epic_key)
 
 
 

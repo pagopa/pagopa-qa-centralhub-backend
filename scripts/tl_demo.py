@@ -67,7 +67,7 @@ IMPORT_TAG = "demo-pq827-base"  # e del branch da importare
 SCOPE = TlScopeCreate(
     code="Demo",
     name="Demo pagamenti",
-    area="Demo",
+    area="Core",
     repo_folder="src/integration/demo/features",
     owner_team="pagopa-team-qa",
 )

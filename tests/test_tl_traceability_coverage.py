@@ -196,7 +196,8 @@ async def test_scenarios_without_requirement_tags_and_other_scopes_are_ignored(
     await _setup(client, scope, actor, ["runnable", "custom", "ui"])
     other = (
         await client.post(
-            f"{BASE}/scopes", json={"code": "O" + uuid.uuid4().hex[:7], "name": "Other"}
+            f"{BASE}/scopes", json={
+                "area": "Core", "code": "O" + uuid.uuid4().hex[:7], "name": "Other"}
         )
     ).json()
     try:
@@ -236,7 +237,9 @@ async def test_scopes_sharing_a_test_object_pool_their_scenarios(client, scope, 
     second = (
         await client.post(
             f"{BASE}/scopes",
-            json={"code": "P" + uuid.uuid4().hex[:7], "name": "Second", "test_object": own},
+            json={
+                "area": "Core",
+                "code": "P" + uuid.uuid4().hex[:7], "name": "Second", "test_object": own},
         )
     ).json()
     try:

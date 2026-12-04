@@ -135,7 +135,9 @@ async def test_detail_exposes_jira_links_with_effective_epic(client, actor, jira
     code = "T" + uuid.uuid4().hex[:8]
     resp = await client.post(
         f"{BASE}/scopes",
-        json={"code": code, "name": "Con epic", "repo_folder": "f", "jira_qa_epic_key": "PQ-495"},
+        json={
+            "area": "Core",
+            "code": code, "name": "Con epic", "repo_folder": "f", "jira_qa_epic_key": "PQ-495"},
     )
     assert resp.status_code == 201, resp.text
     scope_ = resp.json()
@@ -180,20 +182,47 @@ async def test_refresh_updates_cache_and_event_only_on_change(client, scope, act
 async def test_scope_existing_epic_verified_on_save(client, cleanup_scopes, jira):
     code = "T" + uuid.uuid4().hex[:8]
     resp = await client.post(
-        f"{BASE}/scopes", json={"code": code, "name": "x", "jira_qa_epic_key": "PQ-404"}
+        f"{BASE}/scopes", json={
+            "area": "Core", "code": code, "name": "x", "jira_qa_epic_key": "PQ-404"}
     )
     assert resp.status_code == 422
     assert resp.json()["detail"]["code"] == "jira_issue_not_found"
     resp = await client.post(
-        f"{BASE}/scopes", json={"code": code, "name": "x", "jira_qa_epic_key": "PQ-495"}
+        f"{BASE}/scopes", json={
+            "area": "Core", "code": code, "name": "x", "jira_qa_epic_key": "PQ-495"}
     )
     assert resp.status_code == 201, resp.text
     cleanup_scopes.append(resp.json()["id"])
 
 
+@pytest.mark.parametrize(
+    ("key", "status", "code"),
+    [
+        ("PQ-404", 422, "jira_issue_not_found"),
+        ("PQ-12", 422, "jira_not_an_epic"),
+        ("PQ-832 [QA Epic] Gestione", 422, "jira_key_invalid"),
+    ],
+)
+async def test_verify_epic_refuses_what_cannot_be_saved(client, jira, key, status, code):
+    resp = await client.get(f"{BASE}/jira/epics/{key}")
+    assert resp.status_code == status, resp.text
+    assert resp.json()["detail"]["code"] == code
+    assert resp.json()["detail"]["message"]
+
+
+async def test_verify_epic_returns_the_link(client, jira):
+    resp = await client.get(f"{BASE}/jira/epics/pq-495")
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["key"] == "PQ-495"
+    assert body["verified"] is True
+    assert body["summary"] == "[QA Epic] FdR"
+    assert body["url"] == "https://jira.test/browse/PQ-495"
+
+
 async def test_scope_epic_not_an_epic_422(client, cleanup_scopes, jira):
     code = "T" + uuid.uuid4().hex[:8]
-    resp = await client.post(f"{BASE}/scopes", json={"code": code, "name": "x"})
+    resp = await client.post(f"{BASE}/scopes", json={"area": "Core", "code": code, "name": "x"})
     cleanup_scopes.append(resp.json()["id"])
     resp = await client.patch(
         f"{BASE}/scopes/{resp.json()['id']}", json={"jira_qa_epic_key": "PQ-12"}
@@ -284,6 +313,44 @@ async def test_create_reuses_existing_task_found_by_jql(client, scope, actor, ji
     assert resp.status_code == 200, resp.text
     assert jira.created == []
     assert resp.json()["jira_design_key"] == "PQ-555"
+    # found without a parent: it goes under the Epic QA
+    assert jira.calls_of("set_parent") == [("set_parent", "PQ-555", "PQ-495")]
+    assert jira.issues["PQ-555"].parent_key == "PQ-495"
+
+
+async def test_reused_task_already_under_the_epic_is_left_alone(client, scope, actor, jira):
+    await _jira_scope(client, scope, jira)
+    feat = await _new_feature(client, scope, actor, title="Pagamento")
+    jira.add_issue("PQ-556", f"[{feat['code']}] Progettazione — Pagamento",
+                   issue_type="Progettazione Scenari e casi di test", parent_key="PQ-495")
+    assert (await _design(client, feat, actor)).status_code == 200
+    assert jira.calls_of("set_parent") == []
+
+
+async def test_reused_task_that_cannot_move_under_the_epic_warns(client, scope, actor, jira):
+    await _jira_scope(client, scope, jira)
+    feat = await _new_feature(client, scope, actor, title="Pagamento")
+    jira.add_issue("PQ-557", f"[{feat['code']}] Progettazione — Pagamento",
+                   issue_type="Progettazione Scenari e casi di test")
+    jira.fail_once("set_parent", 400, "parent not allowed")
+    resp = await _design(client, feat, actor)
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["jira_design_key"] == "PQ-557"
+    assert "non spostato sotto l'Epic PQ-495" in resp.json()["jira_warning"]
+
+
+async def test_no_relates_link_when_the_product_issue_is_the_epic(client, scope, actor, jira):
+    await _jira_scope(client, scope, jira)
+    feat = await _new_feature(client, scope, actor, title="Pagamento")
+    rev = feat["working_revision"]
+    await client.patch(
+        f"{BASE}/features/{feat['id']}/revisions/{rev['id']}",
+        json={"lock_version": rev["lock_version"], "product_issue_key": "PQ-495",
+              "actor_email": actor["email"]},
+    )
+    assert (await _design(client, feat, actor)).status_code == 200
+    assert jira.created[0]["parent_key"] == "PQ-495"
+    assert jira.links == []
 
 
 async def test_unknown_assignee_creates_unassigned_with_warning(client, scope, actor, jira):

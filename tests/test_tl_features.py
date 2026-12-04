@@ -47,7 +47,7 @@ async def scope(client, actor):
     code = "T" + uuid.uuid4().hex[:8]
     resp = await client.post(
         f"{BASE}/scopes",
-        json={"code": code, "name": "Ambito", "repo_folder": "features/ambito"},
+        json={"area": "Core", "code": code, "name": "Ambito", "repo_folder": "features/ambito"},
     )
     assert resp.status_code == 201
     data = resp.json()
@@ -196,37 +196,66 @@ async def _remove_scenario(client, feat, actor, scenario):
     return resp.json()
 
 
-async def test_number_of_a_removed_draft_scenario_is_reused(client, scope, actor):
+async def _free_scenarios(client, feat):
+    resp = await client.get(f"{BASE}/features/{feat['id']}/free-scenario-numbers")
+    assert resp.status_code == 200, resp.text
+    return resp.json()
+
+
+async def _add_scenario(client, feat, actor, title, number):
+    rev = feat["working_revision"]["id"]
+    return await client.post(
+        f"{BASE}/features/{feat['id']}/revisions/{rev}/scenarios",
+        json={"actor_email": actor["email"], "title": title, "number": number},
+    )
+
+
+async def test_a_removed_draft_scenario_leaves_a_free_number(client, scope, actor):
     feat = await _new_feature(client, scope, actor)
     await _new_scenario(client, feat, actor, "uno")
     second = await _new_scenario(client, feat, actor, "due")
+    await _new_scenario(client, feat, actor, "tre")
     out = await _remove_scenario(client, feat, actor, second)
-    assert [s["number"] for s in out["scenarios"]] == [1]
+    assert [s["number"] for s in out["scenarios"]] == [1, 3]
+    assert await _free_scenarios(client, feat) == {"free": [2], "next": 4}
+
+
+async def test_without_a_choice_a_scenario_goes_on_in_sequence(client, scope, actor):
+    feat = await _new_feature(client, scope, actor)
+    await _new_scenario(client, feat, actor, "uno")
+    second = await _new_scenario(client, feat, actor, "due")
+    await _remove_scenario(client, feat, actor, second)
     third = await _new_scenario(client, feat, actor, "tre")
-    assert third["number"] == 2
-    assert third["tag"].endswith("_001_02")
-    assert third["position"] == 2
+    assert third["number"] == 3
+    assert await _free_scenarios(client, feat) == {"free": [2], "next": 4}
 
 
-async def test_the_lowest_free_number_is_reused_first(client, scope, actor):
+async def test_a_chosen_free_scenario_number_is_reused(client, scope, actor):
     feat = await _new_feature(client, scope, actor)
     one = await _new_scenario(client, feat, actor, "uno")
     two = await _new_scenario(client, feat, actor, "due")
     await _new_scenario(client, feat, actor, "tre")
     await _remove_scenario(client, feat, actor, two)
     await _remove_scenario(client, feat, actor, one)
-    first = await _new_scenario(client, feat, actor, "quattro")
-    second = await _new_scenario(client, feat, actor, "cinque")
-    third = await _new_scenario(client, feat, actor, "sei")
-    assert [first["number"], second["number"], third["number"]] == [1, 2, 4]
+    resp = await _add_scenario(client, feat, actor, "quattro", 2)
+    assert resp.status_code == 201, resp.text
+    assert resp.json()["number"] == 2
+    assert resp.json()["tag"].endswith("_001_02")
+    assert resp.json()["position"] == 2
+    assert await _free_scenarios(client, feat) == {"free": [1], "next": 4}
+    # choosing the next number explicitly is the same as going on in sequence
+    resp = await _add_scenario(client, feat, actor, "cinque", 4)
+    assert resp.status_code == 201, resp.text
+    assert resp.json()["number"] == 4
 
 
 async def test_reused_number_keeps_a_single_scenario_identity(client, scope, actor):
     feat = await _new_feature(client, scope, actor)
     one = await _new_scenario(client, feat, actor, "uno")
     await _remove_scenario(client, feat, actor, one)
-    again = await _new_scenario(client, feat, actor, "uno bis")
-    assert again["number"] == 1
+    resp = await _add_scenario(client, feat, actor, "uno bis", 1)
+    assert resp.status_code == 201, resp.text
+    assert resp.json()["number"] == 1
     async with TestSession() as s:
         rows = (
             await s.execute(
@@ -234,6 +263,69 @@ async def test_reused_number_keeps_a_single_scenario_identity(client, scope, act
             )
         ).scalars().all()
     assert [r.number for r in rows] == [1]
+
+
+@pytest.mark.parametrize("number", [1, 5])
+async def test_a_scenario_number_not_free_is_refused(client, scope, actor, number):
+    feat = await _new_feature(client, scope, actor)
+    await _new_scenario(client, feat, actor, "uno")
+    resp = await _add_scenario(client, feat, actor, "due", number)
+    assert resp.status_code == 409, resp.text
+    assert resp.json()["detail"]["code"] == "number_not_free"
+
+
+async def _free_features(client, scope):
+    resp = await client.get(f"{BASE}/scopes/{scope['id']}/free-feature-numbers")
+    assert resp.status_code == 200, resp.text
+    return resp.json()
+
+
+async def _delete_feature(client, feat, actor):
+    resp = await client.request(
+        "DELETE",
+        f"{BASE}/features/{feat['id']}",
+        json={"actor_email": actor["email"], "delete_jira_keys": []},
+    )
+    assert resp.status_code == 200, resp.text
+
+
+async def test_a_deleted_feature_leaves_a_free_number(client, scope, actor):
+    assert await _free_features(client, scope) == {"free": [], "next": 1}
+    await _new_feature(client, scope, actor, "uno")
+    second = await _new_feature(client, scope, actor, "due")
+    await _new_feature(client, scope, actor, "tre")
+    await _delete_feature(client, second, actor)
+    assert await _free_features(client, scope) == {"free": [2], "next": 4}
+    # without a choice the feature goes on in sequence
+    fourth = await _new_feature(client, scope, actor, "quattro")
+    assert fourth["number"] == 4
+
+
+async def test_a_chosen_free_feature_number_is_reused(client, scope, actor):
+    await _new_feature(client, scope, actor, "uno")
+    second = await _new_feature(client, scope, actor, "due")
+    await _new_feature(client, scope, actor, "tre")
+    await _delete_feature(client, second, actor)
+    again = await _new_feature(client, scope, actor, "due bis", number=2)
+    assert again["number"] == 2
+    assert again["code"] == f"FEAT_002_{scope['code']}"
+    assert await _free_features(client, scope) == {"free": [], "next": 4}
+    following = await _new_feature(client, scope, actor, "quattro", number=4)
+    assert following["number"] == 4
+
+
+@pytest.mark.parametrize("number", [1, 3])
+async def test_a_feature_number_not_free_is_refused(client, scope, actor, number):
+    await _new_feature(client, scope, actor, "uno")
+    resp = await client.post(
+        f"{BASE}/features",
+        json={
+            "scope_id": scope["id"], "title": "due", "actor_email": actor["email"],
+            "number": number,
+        },
+    )
+    assert resp.status_code == 409, resp.text
+    assert resp.json()["detail"]["code"] == "number_not_free"
 
 
 async def test_concurrent_scenario_creation_allocates_distinct_numbers(client, scope, actor):
@@ -288,7 +380,8 @@ async def test_jira_keys_format_validated(client, scope, actor):
 async def test_list_features_filters_by_scope_and_status(client, scope, actor):
     other = (
         await client.post(
-            f"{BASE}/scopes", json={"code": "O" + uuid.uuid4().hex[:8], "name": "Altro"}
+            f"{BASE}/scopes", json={
+                "area": "Core", "code": "O" + uuid.uuid4().hex[:8], "name": "Altro"}
         )
     ).json()
     try:
