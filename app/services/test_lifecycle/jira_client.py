@@ -41,6 +41,8 @@ class JiraIssue:
     issue_type: str
     project: str
     url: str
+    # the issue's parent (an Epic for tasks), when it has one
+    parent_key: str | None = None
 
 
 def _error_message(resp: httpx.Response) -> str:
@@ -115,6 +117,7 @@ class TlJiraClient:
             issue_type=(fields.get("issuetype") or {}).get("name") or "",
             project=(fields.get("project") or {}).get("key") or data["key"].split("-")[0],
             url=self.issue_url(data["key"]),
+            parent_key=(fields.get("parent") or {}).get("key"),
         )
 
     async def get_issue(self, key: str) -> JiraIssue | None:
@@ -124,7 +127,7 @@ class TlJiraClient:
         resp = await self._request(
             "GET",
             f"/rest/api/3/issue/{quote(key)}",
-            params={"fields": "summary,status,issuetype,project"},
+            params={"fields": "summary,status,issuetype,project,parent"},
             ok_statuses=(404,),
         )
         if resp.status_code == 404:
@@ -160,7 +163,7 @@ class TlJiraClient:
             json={
                 "jql": jql,
                 "maxResults": limit,
-                "fields": ["summary", "status", "issuetype", "project"],
+                "fields": ["summary", "status", "issuetype", "project", "parent"],
             },
         )
         return [self._issue(i) for i in resp.json().get("issues", [])]
@@ -214,6 +217,16 @@ class TlJiraClient:
         if issue is None:  # appena creata: non dovrebbe succedere
             raise TlJiraError(502, f"Issue {key} creata ma non leggibile")
         return issue
+
+    async def set_parent(self, key: str, parent_key: str) -> None:
+        """Put an existing issue under `parent_key` (an Epic, for tasks)."""
+        if len(key) > 32 or not _ISSUE_KEY_RE.fullmatch(key):
+            raise TlJiraError(400, "chiave Jira non valida")
+        await self._request(
+            "PUT",
+            f"/rest/api/3/issue/{quote(key)}",
+            json={"fields": {"parent": {"key": parent_key}}},
+        )
 
     async def create_link(self, link_type: str, inward_key: str, outward_key: str) -> None:
         await self._request(

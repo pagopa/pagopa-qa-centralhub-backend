@@ -243,9 +243,10 @@ class FakeJiraClient:
         return f"{self.base}/browse/{key}"
 
     def add_issue(self, key: str, summary: str = "S", issue_type: str = "Story",
-                  status: str = "Backlog", category: str = "new") -> None:
+                  status: str = "Backlog", category: str = "new",
+                  parent_key: str | None = None) -> None:
         self.issues[key] = self._Issue(key, summary, status, category, issue_type,
-                                       key.split("-")[0], self.issue_url(key))
+                                       key.split("-")[0], self.issue_url(key), parent_key)
 
     def fail_once(self, method: str, status: int = 500, message: str = "boom") -> None:
         from app.services.test_lifecycle.jira_client import TlJiraError
@@ -300,8 +301,15 @@ class FakeJiraClient:
         key = f"{fields['project']}-{self._next}"
         self._next += 1
         self.created.append({"key": key, **fields})
-        self.add_issue(key, fields["summary"], fields["issue_type"])
+        self.add_issue(key, fields["summary"], fields["issue_type"],
+                       parent_key=fields.get("parent_key"))
         return self.issues[key]
+
+    async def set_parent(self, key: str, parent_key: str) -> None:
+        from dataclasses import replace
+
+        await self._enter("set_parent", key, parent_key)
+        self.issues[key] = replace(self.issues[key], parent_key=parent_key)
 
     async def create_link(self, link_type: str, inward_key: str, outward_key: str) -> None:
         await self._enter("create_link", link_type, inward_key, outward_key)

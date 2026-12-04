@@ -502,7 +502,16 @@ async def create_task(
                     component=params["component"],
                     assignee_id=assignee,
                 )
-            if params["product"] and not reused:
+            if reused and issue.parent_key != params["epic"]:
+                # a task found by its title (created before the Epic QA was required, or by hand)
+                # goes under the Epic too, so it shows on the Epic's boards
+                try:
+                    await client.set_parent(issue.key, params["epic"])
+                except TlJiraError as exc:
+                    epic = params["epic"]
+                    warnings.append(f"Task non spostato sotto l'Epic {epic}: {exc.message}")
+            # the Epic is already the parent: a "relates to" to it would only duplicate it
+            if params["product"] and params["product"] != params["epic"] and not reused:
                 try:
                     await client.create_link(
                         settings.tl_jira_link_type, issue.key, params["product"]
