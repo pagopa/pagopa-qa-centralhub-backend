@@ -74,17 +74,20 @@ def revision_file_path(scope: TlScope, feature: TlFeature, revision: TlFeatureRe
 
 
 def branch_name(feature: TlFeature, revision: TlFeatureRevision) -> str:
-    return f"qa-hub/{feature.code}-r{revision.number}"
+    """Branch opened on approval, led by the implementation task key when there is one."""
+    lead = f"{feature.jira_impl_key}-" if feature.jira_impl_key else ""
+    return f"qa-hub/{lead}{feature.code}-r{revision.number}"
 
 
 def pr_title(feature: TlFeature, revision: TlFeatureRevision) -> str:
-    """Titolo della PR, con in testa la chiave del task Jira di progettazione.
+    """Titolo della PR, con in testa la chiave del task Jira di implementazione.
 
     Con la chiave nel titolo Jira collega la PR al task e, con l'automazione di default,
-    lo porta in Done al merge.
+    lo porta in Done al merge. Senza task di implementazione resta quello di progettazione.
     """
     title = f"[{feature.code}] {revision.title} (r{revision.number})"
-    return f"{feature.jira_design_key} {title}" if feature.jira_design_key else title
+    key = feature.jira_impl_key or feature.jira_design_key
+    return f"{key} {title}" if key else title
 
 
 def commit_message(scope: TlScope, feature: TlFeature, revision: TlFeatureRevision) -> str:

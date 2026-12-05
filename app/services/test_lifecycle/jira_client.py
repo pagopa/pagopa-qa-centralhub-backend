@@ -228,6 +228,35 @@ class TlJiraClient:
             json={"fields": {"parent": {"key": parent_key}}},
         )
 
+    async def move_to_status(self, key: str, status: str) -> bool:
+        """Move the issue to the status named `status` (case ignored) through its workflow.
+
+        Returns False when the issue is already there. A status that no transition of the issue
+        leads to is a `TlJiraError` (422).
+        """
+        if len(key) > 32 or not _ISSUE_KEY_RE.fullmatch(key):
+            raise TlJiraError(400, "chiave Jira non valida")
+        path = f"/rest/api/3/issue/{quote(key)}"
+        current = await self.get_issue(key)
+        if current is None:
+            raise TlJiraError(404, f"Issue {key} non trovata")
+        wanted = status.strip().casefold()
+        if current.status.casefold() == wanted:
+            return False
+        transitions = (await self._request("GET", f"{path}/transitions")).json()
+        found = next(
+            (
+                t["id"]
+                for t in transitions.get("transitions") or []
+                if ((t.get("to") or {}).get("name") or "").casefold() == wanted
+            ),
+            None,
+        )
+        if found is None:
+            raise TlJiraError(422, f"nessuna transizione verso lo stato {status}")
+        await self._request("POST", f"{path}/transitions", json={"transition": {"id": found}})
+        return True
+
     async def create_link(self, link_type: str, inward_key: str, outward_key: str) -> None:
         await self._request(
             "POST",

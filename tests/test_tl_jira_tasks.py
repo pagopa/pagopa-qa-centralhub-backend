@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import uuid
 
 import pytest
@@ -645,3 +646,99 @@ async def test_approval_without_epic_keeps_it_and_asks_for_the_epic(client, scop
     )
     assert resp.status_code == 200, resp.text
     assert resp.json()["jira_impl_key"] and resp.json()["jira_error"] is None
+
+
+# ── Stato del task di progettazione lungo la review ───────────────────────────
+
+
+async def _events(fid, action):
+    async with TestSession() as s:
+        rows = (
+            await s.execute(
+                select(AuditLog).where(AuditLog.resource_id == fid, AuditLog.action == action)
+            )
+        ).scalars().all()
+    return [json.loads(r.detail) for r in rows]
+
+
+async def test_the_design_task_follows_the_review(client, scope, actor, jira):
+    from tests.test_tl_workflow import _do, _ready_feature
+
+    await _jira_scope(client, scope, jira)
+    reviewer = await _make_user("rev")
+    detail = await _ready_feature(client, scope, actor, reviewer)
+
+    detail = (await _do(client, detail, "submit", actor["email"])).json()
+    assert jira.issues["PQ-12"].status == "In Review"
+    assert _link(detail, "design")["status"] == "In Review"
+
+    resp = await _do(client, detail, "request_changes", reviewer["email"], note="Da rivedere")
+    assert resp.status_code == 200, resp.text
+    assert jira.issues["PQ-12"].status == "In Progress"
+
+    detail = (await _do(client, resp.json(), "submit", actor["email"])).json()
+    assert jira.issues["PQ-12"].status == "In Review"
+    done = (await _do(client, detail, "approve", reviewer["email"])).json()
+    assert jira.issues["PQ-12"].status == "Done"
+    assert _link(done, "design")["category"] == "done"
+
+    moves = [c[2] for c in jira.calls_of("move_to_status")]
+    assert moves == ["In Review", "In Progress", "In Review", "Done"]
+    statuses = [e["status"] for e in await _events(done["id"], "tl.jira.status_changed")]
+    assert sorted(statuses) == sorted(moves)
+
+
+async def test_a_design_task_already_in_the_status_is_left_alone(client, scope, actor, jira):
+    from tests.test_tl_workflow import _do, _ready_feature
+
+    jira.add_issue("PQ-12", "Progettazione esistente", status="In Review", category="indeterminate")
+    reviewer = await _make_user("rev")
+    detail = await _ready_feature(client, scope, actor, reviewer)
+    detail = (await _do(client, detail, "submit", actor["email"])).json()
+    assert len(jira.calls_of("move_to_status")) == 1
+    assert await _events(detail["id"], "tl.jira.status_changed") == []
+
+
+async def test_a_jira_failure_never_blocks_the_review(client, scope, actor, jira):
+    from tests.test_tl_workflow import _do, _ready_feature
+
+    reviewer = await _make_user("rev")
+    detail = await _ready_feature(client, scope, actor, reviewer)
+    jira.fail_once("move_to_status", 500, "Jira giù")
+    resp = await _do(client, detail, "submit", actor["email"])
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["working_revision"]["status"] == "in_review"
+    assert jira.issues["PQ-12"].status == "Backlog"
+    assert (await _feature_row(detail["id"])).jira_error is None
+    failed = await _events(detail["id"], "tl.jira.status_failed")
+    assert failed == [{"key": "PQ-12", "status": "In Review", "message": "Jira giù"}]
+
+
+async def test_an_empty_status_setting_leaves_the_design_task_alone(
+    client, scope, actor, jira, monkeypatch
+):
+    from app.config import settings
+    from tests.test_tl_workflow import _do, _ready_feature
+
+    monkeypatch.setattr(settings, "tl_jira_status_in_review", "")
+    reviewer = await _make_user("rev")
+    detail = await _ready_feature(client, scope, actor, reviewer)
+    assert (await _do(client, detail, "submit", actor["email"])).status_code == 200
+    assert jira.calls_of("move_to_status") == []
+
+
+async def test_branch_and_pr_lead_with_the_implementation_task(
+    client, scope, actor, jira, monkeypatch
+):
+    from tests.tl_fakes import FakeGitClient, install_fake_git
+
+    git = install_fake_git(monkeypatch, FakeGitClient())
+    await _jira_scope(client, scope, jira)
+    done = await _approved_with_jira(client, scope, actor, jira)
+    impl = done["jira_impl_key"]
+    assert impl
+    branch = f"qa-hub/{impl}-{done['code']}-r1"
+    assert [c[1] for c in git.calls_of("create_branch")] == [branch]
+    (_, head, _, title, _) = git.calls_of("create_pull")[0]
+    assert head == branch
+    assert title.startswith(f"{impl} [{done['code']}] ")
