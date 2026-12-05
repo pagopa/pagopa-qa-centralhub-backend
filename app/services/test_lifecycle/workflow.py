@@ -390,10 +390,79 @@ async def _apply_transition(
     await db.commit()
     await db.refresh(rev)
     actor_email = actor.email  # gli step successivi fanno rollback: l'oggetto scade
+    design_status = _DESIGN_TASK_STATUS.get(action)
+    if design_status is not None:
+        await _jira_design_status_best_effort(db, feature_id, design_status(), actor_email)
     if action == TlTransitionAction.APPROVE:
-        await _publish_best_effort(db, feature_id, revision_id, actor)
+        # the implementation task first: its key names the branch and the PR
         await _jira_impl_best_effort(db, feature_id, actor_email)
+        actor = await resolve_actor(db, actor_email)
+        await _publish_best_effort(db, feature_id, revision_id, actor)
     return await features_svc.get_feature_detail(db, feature_id, actor_email)
+
+
+# The design task follows the review: in review, back to work, done once approved.
+_DESIGN_TASK_STATUS = {
+    TlTransitionAction.SUBMIT: lambda: settings.tl_jira_status_in_review,
+    TlTransitionAction.WITHDRAW_APPROVAL: lambda: settings.tl_jira_status_in_review,
+    TlTransitionAction.REQUEST_CHANGES: lambda: settings.tl_jira_status_in_progress,
+    TlTransitionAction.WITHDRAW: lambda: settings.tl_jira_status_in_progress,
+    TlTransitionAction.APPROVE: lambda: settings.tl_jira_status_done,
+}
+
+
+async def _jira_design_status_best_effort(
+    db: AsyncSession, feature_id: uuid.UUID, status: str, actor_email: str
+) -> None:
+    """After a committed review step: move the design task to `status`. Never propagated.
+
+    No design task, no status configured or Jira not configured: nothing to do. A Jira error is
+    logged and recorded in the history (`tl.jira.status_failed`); the review step stays valid.
+    """
+    feature = await db.get(TlFeature, feature_id, populate_existing=True)
+    key = feature.jira_design_key if feature else None
+    if not key or not status.strip():
+        return
+    await db.rollback()  # no row locks held during the Jira calls
+    try:
+        client = jira_mod.get_jira_client()
+    except jira_mod.TlJiraNotConfigured:
+        return
+    issue = None
+    try:
+        moved = await client.move_to_status(key, status)
+        if moved:
+            issue = await client.get_issue(key)
+    except Exception as exc:  # the review step is already saved: never a 500
+        await db.rollback()
+        message = exc.message if isinstance(exc, jira_mod.TlJiraError) else str(exc)
+        logger.warning(
+            "Task Jira %s non spostato in %s: %s",
+            log_safe(key),
+            log_safe(status),
+            log_safe(message),
+        )
+        actor = await resolve_actor(db, actor_email)
+        feature = await features_svc._lock_feature(db, feature_id)
+        history.record_event(
+            db,
+            feature.id,
+            "tl.jira.status_failed",
+            actor,
+            {"key": key, "status": status, "message": message},
+        )
+        await db.commit()
+        return
+    if not moved:
+        return
+    actor = await resolve_actor(db, actor_email)
+    feature = await features_svc._lock_feature(db, feature_id)
+    if issue is not None:
+        jira_tasks.merge_cache(feature, {key: jira_tasks._entry(issue)})
+    history.record_event(
+        db, feature.id, "tl.jira.status_changed", actor, {"key": key, "status": status}
+    )
+    await db.commit()
 
 
 async def _publish_best_effort(

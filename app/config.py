@@ -119,6 +119,10 @@ class Settings(BaseSettings):
     tl_jira_label: str = "testing"
     tl_jira_link_type: str = "Relates"
     tl_jira_refresh_interval_s: float = 900.0
+    # status the design task is moved to on submit / request changes / approval ("" = left alone)
+    tl_jira_status_in_review: str = "In Review"
+    tl_jira_status_in_progress: str = "In Progress"
+    tl_jira_status_done: str = "Done"
     # Jira status of the tickets linked to NRT/TAS/QG runs
     nrt_ticket_refresh_interval_s: float = 1800.0
     # Test Lifecycle — NRT

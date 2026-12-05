@@ -17,7 +17,7 @@ from app.models.test_lifecycle import (
     TlIssueStatus,
     TlScope,
 )
-from app.services.test_lifecycle.git_publish import pr_title, slugify
+from app.services.test_lifecycle.git_publish import branch_name, pr_title, slugify
 from tests._db import TestSession
 from tests.test_tl_features import (  # noqa: F401  (fixture riusate)
     BASE,
@@ -73,6 +73,15 @@ def test_pr_title_with_and_without_design_key():
     assert pr_title(feature, rev) == "PQ-34 [FEAT_007_Cup] Pagamento (r2)"
     feature.jira_design_key = None  # es. feature migrata senza task di progettazione
     assert pr_title(feature, rev) == "[FEAT_007_Cup] Pagamento (r2)"
+
+
+def test_pr_title_and_branch_lead_with_the_implementation_task():
+    feature = TlFeature(code="FEAT_001_GEC", jira_design_key="PQ-836", jira_impl_key="PQ-909")
+    rev = TlFeatureRevision(title="Recupero", number=1)
+    assert pr_title(feature, rev) == "PQ-909 [FEAT_001_GEC] Recupero (r1)"
+    assert branch_name(feature, rev) == "qa-hub/PQ-909-FEAT_001_GEC-r1"
+    feature.jira_impl_key = None  # task not created (Jira down): the names of before
+    assert branch_name(feature, rev) == "qa-hub/FEAT_001_GEC-r1"
 
 
 def test_slugify():

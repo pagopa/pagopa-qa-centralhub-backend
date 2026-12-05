@@ -311,6 +311,21 @@ class FakeJiraClient:
         await self._enter("set_parent", key, parent_key)
         self.issues[key] = replace(self.issues[key], parent_key=parent_key)
 
+    async def move_to_status(self, key: str, status: str) -> bool:
+        from dataclasses import replace
+
+        await self._enter("move_to_status", key, status)
+        issue = self.issues.get(key)
+        if issue is None:
+            from app.services.test_lifecycle.jira_client import TlJiraError
+
+            raise TlJiraError(404, f"Issue {key} non trovata")
+        if issue.status.casefold() == status.casefold():
+            return False
+        category = {"done": "done", "backlog": "new"}.get(status.casefold(), "indeterminate")
+        self.issues[key] = replace(issue, status=status, status_category=category)
+        return True
+
     async def create_link(self, link_type: str, inward_key: str, outward_key: str) -> None:
         await self._enter("create_link", link_type, inward_key, outward_key)
         self.links.append((link_type, inward_key, outward_key))

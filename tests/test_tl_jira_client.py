@@ -137,6 +137,47 @@ async def test_set_parent_payload():
     assert json.loads(seen[0].content) == {"fields": {"parent": {"key": "PQ-495"}}}
 
 
+_TRANSITIONS = {
+    "transitions": [
+        {"id": "31", "name": "Start", "to": {"name": "In Progress"}},
+        {"id": "71", "name": "Review", "to": {"name": "In Review"}},
+    ]
+}
+
+
+async def test_move_to_status_runs_the_transition_leading_there():
+    def handler(r: httpx.Request) -> httpx.Response:
+        if r.url.path.endswith("/transitions"):
+            if r.method == "GET":
+                return httpx.Response(200, json=_TRANSITIONS)
+            return httpx.Response(204)
+        return httpx.Response(200, json=_issue("PQ-836", status="Backlog"))
+
+    client, seen = _client(handler)
+    assert await client.move_to_status("PQ-836", "in review") is True
+    post = seen[-1]
+    assert post.method == "POST" and post.url.path == "/rest/api/3/issue/PQ-836/transitions"
+    assert json.loads(post.content) == {"transition": {"id": "71"}}
+
+
+async def test_move_to_status_does_nothing_when_already_there():
+    client, seen = _client(lambda r: httpx.Response(200, json=_issue("PQ-836", status="In Review")))
+    assert await client.move_to_status("PQ-836", "In Review") is False
+    assert [r.method for r in seen] == ["GET"]
+
+
+async def test_move_to_status_without_a_transition_is_an_error():
+    def handler(r: httpx.Request) -> httpx.Response:
+        if r.url.path.endswith("/transitions"):
+            return httpx.Response(200, json=_TRANSITIONS)
+        return httpx.Response(200, json=_issue("PQ-836"))
+
+    client, _ = _client(handler)
+    with pytest.raises(TlJiraError) as exc:
+        await client.move_to_status("PQ-836", "Done")
+    assert exc.value.status == 422
+
+
 async def test_issue_reads_its_parent():
     data = _issue("PQ-900", itype="Task")
     data["fields"]["parent"] = {"key": "PQ-495"}
