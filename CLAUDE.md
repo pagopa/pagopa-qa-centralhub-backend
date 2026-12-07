@@ -20,7 +20,7 @@ Code: `app/services/status_page*.py`, `app/tasks/{sync,enrich}_status_page.py`,
 - **Hidden / manual entries** stay in the catalog, are still synced (REPO for manual ones) and
   are still served by `/applications/{id}` and `/versions`.
 - **Enrichment** (change summaries, technology) runs as its own Celery task after each sync and
-  must never fail or starve the sync: own advisory lock (sync 671, enrich 672), GitHub budget
+  must never fail or starve the sync: own advisory lock (sync 671, enrich 672; 673 marks a pending sync so targeted refreshes back off), GitHub budget
   reserve (`STATUS_PAGE_GITHUB_RESERVE`), stop on any rate limit, 3 retries per item, per-item
   DB isolation, circuit breaker on repeated outages.
 - **GitHub calls** build paths only through `repo_path` / `contents_path` / `compare_path` in
@@ -56,7 +56,7 @@ and `docs/superpowers/specs/2026-11-14-flaky-scenarios-management-design.md`.
   parameters are `FLAKY_*` settings; if they change, update the "Come funziona" copy in the
   frontend and the Grafana panel descriptions.
 - **Recompute** runs daily at 12:00 Europe/Rome (beat `nowfun`, Celery timezone unchanged) and on
-  demand, under advisory lock 670 (status page uses 671/672). A new task module must be imported
+  demand, under advisory lock 670 (status page uses 671/672/673). A new task module must be imported
   in `app/tasks/__init__.py` or the worker never registers it.
 - **Permissions** `view:flaky` (all roles) and `manage:flaky` (all but guest) are enforced only in
   the frontend; the backend takes the acting user's email from the request body.

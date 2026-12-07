@@ -20,7 +20,10 @@ from app.services.status_page_sources import Reading, read_env, read_repo
 logger = structlog.get_logger(__name__)
 
 SYNC_LOCK_ID = 671
-SYNC_LOCK_WAIT_S = 10.0  # how long a full sync waits for running refreshes (shared holders)
+# Held by a full sync from the moment it starts, also while it waits for SYNC_LOCK_ID: new
+# refreshes see it and give up, so the running ones finish and cannot starve the sync.
+SYNC_PENDING_LOCK_ID = 673
+SYNC_LOCK_WAIT_S = 120.0  # how long a full sync waits for running refreshes (shared holders)
 _LOCK_RETRY_S = 0.5
 MAX_ERRORS = 20
 QUEUED_STALE_AFTER = timedelta(minutes=10)
@@ -369,20 +372,28 @@ async def run_sync(db: AsyncSession, *, trigger: str, requested_by: str | None) 
         bind = db.bind
         lock_engine = bind if bind is not None and hasattr(bind, "connect") else app_engine
         async with lock_engine.connect() as lock_conn:
-            acquired = await _acquire_exclusive(lock_conn)
-            if not acquired:
-                logger.info("run_sync skipped: another synchronization holds the lock")
-                existing = await get_sync_status(db)
-                if existing is not None:
-                    db.expunge(existing)
-                await db.rollback()
-                return existing or SpSyncStatus(id=1, status="RUNNING", trigger=trigger)
+            pending = bool(
+                await lock_conn.scalar(select(func.pg_try_advisory_lock(SYNC_PENDING_LOCK_ID)))
+            )
+            acquired = pending and await _acquire_exclusive(lock_conn)
             try:
+                if not acquired:
+                    logger.info("run_sync skipped: another synchronization holds the lock")
+                    existing = await get_sync_status(db)
+                    if existing is not None:
+                        db.expunge(existing)
+                    await db.rollback()
+                    return existing or SpSyncStatus(id=1, status="RUNNING", trigger=trigger)
                 return await _run_locked(db, trigger=trigger, requested_by=requested_by)
             finally:
-                await lock_conn.execute(
-                    text("SELECT pg_advisory_unlock(:id)"), {"id": SYNC_LOCK_ID}
-                )
+                if acquired:
+                    await lock_conn.execute(
+                        text("SELECT pg_advisory_unlock(:id)"), {"id": SYNC_LOCK_ID}
+                    )
+                if pending:
+                    await lock_conn.execute(
+                        text("SELECT pg_advisory_unlock(:id)"), {"id": SYNC_PENDING_LOCK_ID}
+                    )
                 await lock_conn.commit()
     except Exception:
         logger.exception("run_sync failed")

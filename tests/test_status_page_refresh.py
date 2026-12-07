@@ -279,3 +279,39 @@ async def test_refresh_does_not_touch_sync_status(product: Any) -> None:
     async with TestSession() as db:
         after = await db.get(SpSyncStatus, 1)
         assert (None if after is None else (after.status, after.finished_at)) == snapshot
+
+
+@pytest.mark.asyncio
+async def test_refresh_holds_the_sync_lock_on_its_own_session(product: Any) -> None:
+    """The shared sync lock lives on the session connection: one pooled connection per refresh."""
+    _, apps = product
+    p1, p2 = _sources(delay=1.0)
+
+    async def one() -> Any:
+        async with TestSession() as db:
+            return await refresh_application(db, apps[0].id, requested_by=USER)
+
+    with p1, p2:
+        task = asyncio.create_task(one())
+        await asyncio.sleep(0.5)
+        async with test_engine.connect() as other:
+            advisory = set(
+                await other.scalars(
+                    text(
+                        "SELECT pid FROM pg_locks WHERE locktype = 'advisory' "
+                        "AND objid = :i AND mode = 'ShareLock'"
+                    ),
+                    {"i": SYNC_LOCK_ID},
+                )
+            )
+            on_table = set(
+                await other.scalars(
+                    text(
+                        "SELECT pid FROM pg_locks WHERE locktype = 'relation' "
+                        "AND relation = 'sp_applications'::regclass"
+                    )
+                )
+            )
+        await task
+    assert len(advisory) == 1
+    assert advisory <= on_table

@@ -17,7 +17,6 @@ import structlog
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.db import engine as app_engine
 from app.models.status_page import SpApplication, SpProduct, SpVersionState
 from app.schemas.status_page import ApplicationRowOut
 from app.services import status_page_sync as sync
@@ -78,22 +77,7 @@ async def _refresh(
 ) -> RefreshResult:
     if not application_ids:
         return RefreshResult()
-    bind = db.bind
-    lock_engine = bind if bind is not None and hasattr(bind, "connect") else app_engine
-    async with lock_engine.connect() as lock_conn:
-        acquired = bool(
-            await lock_conn.scalar(select(func.pg_try_advisory_lock_shared(sync.SYNC_LOCK_ID)))
-        )
-        if not acquired:
-            await db.rollback()
-            raise sync.StatusPageSyncInProgressError
-        try:
-            result = await _read_and_apply(db, application_ids)
-        finally:
-            await lock_conn.execute(
-                text("SELECT pg_advisory_unlock_shared(:id)"), {"id": sync.SYNC_LOCK_ID}
-            )
-            await lock_conn.commit()
+    result = await _read_and_apply(db, application_ids)
     result.rows = await get_rows(db, application_ids)
     logger.info(
         "status_page_refresh",
@@ -106,8 +90,30 @@ async def _refresh(
     return result
 
 
+async def _sync_idle(db: AsyncSession) -> bool:
+    """True when no full sync runs or waits to run; then holds the sync lock for this transaction.
+
+    A pending sync holds SYNC_PENDING_LOCK_ID: probing it in shared mode fails, and on success
+    the probe is released at once (CASE evaluates in order) so it never delays the sync.
+    """
+    probe = text(
+        "SELECT CASE WHEN pg_try_advisory_lock_shared(:pending) "
+        "THEN pg_advisory_unlock_shared(:pending) ELSE false END"
+    )
+    if not await db.scalar(probe, {"pending": sync.SYNC_PENDING_LOCK_ID}):
+        return False
+    return bool(await db.scalar(select(func.pg_try_advisory_xact_lock_shared(sync.SYNC_LOCK_ID))))
+
+
 async def _read_and_apply(db: AsyncSession, application_ids: set[uuid.UUID]) -> RefreshResult:
-    """Read and store the applications not read recently, under a row lock on each of them."""
+    """Read and store the applications not read recently, under a row lock on each of them.
+
+    The sync lock is taken in shared mode for this transaction only, on the session's own
+    connection, so a refresh holds one pooled connection and the lock goes with the commit.
+    """
+    if not await _sync_idle(db):
+        await db.rollback()
+        raise sync.StatusPageSyncInProgressError
     try:
         applications = list(
             await db.scalars(

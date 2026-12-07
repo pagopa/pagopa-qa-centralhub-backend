@@ -61,12 +61,14 @@ available to every role, guests included.
   refresh writing in between would be overwritten by older readings and create fake rollback
   events. So:
   - the full sync keeps advisory lock 671 in **exclusive** mode, as today;
-  - a refresh takes lock 671 in **shared** mode with a non-blocking try
-    (`pg_try_advisory_lock_shared`): many refreshes run together, and a refresh during a full
-    sync gets `409`;
-  - the full sync, before starting, **waits a few seconds** for running refreshes to release
-    the shared lock instead of skipping its run; only if it is still not free does it behave
-    as today.
+  - a refresh takes lock 671 in **shared** mode with a non-blocking try, for its transaction
+    only (`pg_try_advisory_xact_lock_shared`, on the session's own connection): many refreshes
+    run together, and a refresh during a full sync gets `409`;
+  - the full sync, before starting, takes lock 673 ("sync pending") and **waits up to 120 s**
+    for running refreshes to release the shared lock instead of skipping its run; only if it
+    is still not free does it behave as today. Refreshes probe 673 first and get `409` while
+    it is held, so a stream of new refreshes cannot starve the sync. (Final-review fix: the
+    first version waited 10 s with no pending flag.)
 - **Same application refreshed twice at once:** the refresh locks the application's row
   (`SELECT … FOR UPDATE` on `sp_applications`) for the read-and-write; the second request
   waits, then finds a read younger than 30 s and returns the stored state (outcome 2).
