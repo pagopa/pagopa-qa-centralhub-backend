@@ -330,7 +330,7 @@ async def test_flags(world: World) -> None:
     assert (await row(world, dev_ahead)).flags == ["ALIGNED"]
     b = await row(world, broken)
     assert "UNREACHABLE" in b.flags and "ALIGNED" not in b.flags
-    assert (await row(world, untested)).flags == ["UNTESTED", "UNDER_QA"]
+    assert (await row(world, untested)).flags == ["ALIGNED", "UNTESTED", "UNDER_QA"]
     assert (await row(world, behind)).envs["PROD"].drift == "BEHIND"
 
 
