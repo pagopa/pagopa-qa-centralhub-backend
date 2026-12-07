@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Protocol
 
@@ -9,7 +10,7 @@ import httpx
 import structlog
 from sqlalchemy import func, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 
 from app.config import settings
 from app.core.db import engine as app_engine
@@ -19,6 +20,11 @@ from app.services.status_page_sources import Reading, read_env, read_repo
 logger = structlog.get_logger(__name__)
 
 SYNC_LOCK_ID = 671
+# Held by a full sync from the moment it starts, also while it waits for SYNC_LOCK_ID: new
+# refreshes see it and give up, so the running ones finish and cannot starve the sync.
+SYNC_PENDING_LOCK_ID = 673
+SYNC_LOCK_WAIT_S = 120.0  # how long a full sync waits for running refreshes (shared holders)
+_LOCK_RETRY_S = 0.5
 MAX_ERRORS = 20
 QUEUED_STALE_AFTER = timedelta(minutes=10)
 RUNNING_STALE_AFTER = timedelta(minutes=30)
@@ -244,6 +250,47 @@ async def _read_all(
         return list(await asyncio.gather(*tasks))
 
 
+@dataclass
+class ApplyOutcome:
+    reads_failed: int = 0
+    errors: list[str] = field(default_factory=list)
+    events: int = 0
+
+
+async def _apply_readings(
+    db: AsyncSession,
+    applications: list[SpApplication],
+    readings: list[tuple[SpApplication, Reading]],
+    checked_at: datetime,
+) -> ApplyOutcome:
+    """Apply the readings of ``applications`` to their stored states. Does not commit."""
+    ids = [app.id for app in applications]
+    states: dict[tuple[uuid.UUID, str], SpVersionState] = {}
+    if ids:
+        existing = await db.scalars(
+            select(SpVersionState).where(SpVersionState.application_id.in_(ids))
+        )
+        states = {(s.application_id, s.target): s for s in existing}
+
+    outcome = ApplyOutcome()
+    for app, reading in readings:
+        state, event = apply_reading(
+            states.get((app.id, reading.target)), reading, checked_at, app.id
+        )
+        if (app.id, reading.target) not in states:
+            db.add(state)
+            states[(app.id, reading.target)] = state
+        if event is not None:
+            db.add(event)
+            outcome.events += 1
+        if reading.read_status != "OK":
+            outcome.reads_failed += 1
+            if len(outcome.errors) < MAX_ERRORS:
+                detail = reading.error_detail or reading.read_status
+                outcome.errors.append(f"{app.name} {reading.target}: {detail}")
+    return outcome
+
+
 async def _run_locked(db: AsyncSession, *, trigger: str, requested_by: str | None) -> SpSyncStatus:
     now = _utcnow()
     status = await _get_or_create_status(db)
@@ -286,39 +333,16 @@ async def _run_locked(db: AsyncSession, *, trigger: str, requested_by: str | Non
             and (reading.target == "REPO" or source_by_id[app.id] != "MANUAL")
         ]
 
-        ids = [app.id for app in applications]
-        states: dict[tuple[uuid.UUID, str], SpVersionState] = {}
-        if ids:
-            existing = await db.scalars(
-                select(SpVersionState).where(SpVersionState.application_id.in_(ids))
-            )
-            states = {(s.application_id, s.target): s for s in existing}
-
-        errors: list[str] = []
-        reads_failed = 0
-        for app, reading in readings:
-            state, event = apply_reading(
-                states.get((app.id, reading.target)), reading, checked_at, app.id
-            )
-            if (app.id, reading.target) not in states:
-                db.add(state)
-                states[(app.id, reading.target)] = state
-            if event is not None:
-                db.add(event)
-            if reading.read_status != "OK":
-                reads_failed += 1
-                if len(errors) < MAX_ERRORS:
-                    detail = reading.error_detail or reading.read_status
-                    errors.append(f"{app.name} {reading.target}: {detail}")
+        outcome = await _apply_readings(db, applications, readings, checked_at)
 
         finished = _utcnow()
         status = await _get_or_create_status(db)
-        status.status = "PARTIAL" if reads_failed else "OK"
+        status.status = "PARTIAL" if outcome.reads_failed else "OK"
         status.finished_at = finished
         status.last_success_at = finished
         status.applications_checked = len(applications)
-        status.reads_failed = reads_failed
-        status.errors = errors
+        status.reads_failed = outcome.reads_failed
+        status.errors = outcome.errors
         await db.commit()
         return status
     except Exception as exc:
@@ -327,25 +351,49 @@ async def _run_locked(db: AsyncSession, *, trigger: str, requested_by: str | Non
         raise
 
 
+async def _acquire_exclusive(lock_conn: AsyncConnection) -> bool:
+    """Take the sync lock, waiting up to ``SYNC_LOCK_WAIT_S`` for running refreshes.
+
+    Refreshes hold the lock in shared mode for a couple of seconds; another full sync holds it
+    for minutes, so after the wait the run is skipped as before.
+    """
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + SYNC_LOCK_WAIT_S
+    while True:
+        if await lock_conn.scalar(select(func.pg_try_advisory_lock(SYNC_LOCK_ID))):
+            return True
+        if loop.time() >= deadline:
+            return False
+        await asyncio.sleep(_LOCK_RETRY_S)
+
+
 async def run_sync(db: AsyncSession, *, trigger: str, requested_by: str | None) -> SpSyncStatus:
     try:
         bind = db.bind
         lock_engine = bind if bind is not None and hasattr(bind, "connect") else app_engine
         async with lock_engine.connect() as lock_conn:
-            acquired = bool(await lock_conn.scalar(select(func.pg_try_advisory_lock(SYNC_LOCK_ID))))
-            if not acquired:
-                logger.info("run_sync skipped: another synchronization holds the lock")
-                existing = await get_sync_status(db)
-                if existing is not None:
-                    db.expunge(existing)
-                await db.rollback()
-                return existing or SpSyncStatus(id=1, status="RUNNING", trigger=trigger)
+            pending = bool(
+                await lock_conn.scalar(select(func.pg_try_advisory_lock(SYNC_PENDING_LOCK_ID)))
+            )
+            acquired = pending and await _acquire_exclusive(lock_conn)
             try:
+                if not acquired:
+                    logger.info("run_sync skipped: another synchronization holds the lock")
+                    existing = await get_sync_status(db)
+                    if existing is not None:
+                        db.expunge(existing)
+                    await db.rollback()
+                    return existing or SpSyncStatus(id=1, status="RUNNING", trigger=trigger)
                 return await _run_locked(db, trigger=trigger, requested_by=requested_by)
             finally:
-                await lock_conn.execute(
-                    text("SELECT pg_advisory_unlock(:id)"), {"id": SYNC_LOCK_ID}
-                )
+                if acquired:
+                    await lock_conn.execute(
+                        text("SELECT pg_advisory_unlock(:id)"), {"id": SYNC_LOCK_ID}
+                    )
+                if pending:
+                    await lock_conn.execute(
+                        text("SELECT pg_advisory_unlock(:id)"), {"id": SYNC_PENDING_LOCK_ID}
+                    )
                 await lock_conn.commit()
     except Exception:
         logger.exception("run_sync failed")
