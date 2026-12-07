@@ -351,6 +351,7 @@ def _build_row(
 
 async def _load_all(
     db: AsyncSession,
+    application_ids: set[uuid.UUID] | None = None,
 ) -> tuple[
     list[tuple[SpApplication, SpProduct]],
     dict[uuid.UUID, dict[str, SpVersionState]],
@@ -364,12 +365,19 @@ async def _load_all(
             await db.execute(
                 select(SpApplication, SpProduct)
                 .join(SpProduct)
-                .where(not_(SpApplication.hidden), not_(SpProduct.hidden))
+                .where(
+                    not_(SpApplication.hidden),
+                    not_(SpProduct.hidden),
+                    *(() if application_ids is None else (SpApplication.id.in_(application_ids),)),
+                )
             )
         ).all()
     ]
+    state_query = select(SpVersionState)
+    if application_ids is not None:
+        state_query = state_query.where(SpVersionState.application_id.in_(application_ids))
     states: dict[uuid.UUID, dict[str, SpVersionState]] = defaultdict(dict)
-    for state in (await db.execute(select(SpVersionState))).scalars():
+    for state in (await db.execute(state_query)).scalars():
         states[state.application_id][state.target] = state
     deployed = [
         (app, state.version)
@@ -381,6 +389,18 @@ async def _load_all(
     windows = await _current_windows(db)
     stacks = await _load_stacks(db, {app.repository for app, _ in pairs})
     return pairs, states, runs, windows, stacks
+
+
+async def get_rows(db: AsyncSession, application_ids: set[uuid.UUID]) -> list[ApplicationRowOut]:
+    """The visible rows of ``application_ids``, built as in ``get_status``, sorted by name."""
+    if not application_ids:
+        return []
+    pairs, states, runs, windows, stacks = await _load_all(db, application_ids)
+    rows = [
+        _build_row(app, states.get(app.id, {}), runs, windows, stack=stacks.get(app.repository))
+        for app, _ in pairs
+    ]
+    return sorted(rows, key=lambda r: r.name)
 
 
 async def get_status(db: AsyncSession) -> StatusOut:
