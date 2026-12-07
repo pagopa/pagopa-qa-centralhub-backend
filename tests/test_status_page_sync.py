@@ -402,7 +402,10 @@ async def test_run_sync_db_failure_records_failed(catalog: list[SpApplication]) 
 
 
 @pytest.mark.asyncio
-async def test_run_sync_returns_when_lock_held(catalog: list[SpApplication]) -> None:
+async def test_run_sync_returns_when_lock_held(
+    catalog: list[SpApplication], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(svc, "SYNC_LOCK_WAIT_S", 0.5)
     async with TestSession() as db:
         db.add(SpSyncStatus(id=1, status="OK", trigger="SCHEDULED", applications_checked=7))
         await db.commit()
@@ -423,6 +426,31 @@ async def test_run_sync_returns_when_lock_held(catalog: list[SpApplication]) -> 
     async with TestSession() as db:
         row = await db.get(SpSyncStatus, 1)
     assert row is not None and row.status == "OK" and row.applications_checked == 7
+
+
+@pytest.mark.asyncio
+async def test_run_sync_waits_for_a_shared_holder(
+    catalog: list[SpApplication], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(svc, "SYNC_LOCK_WAIT_S", 3.0)
+    from tests._db import test_engine
+
+    p1, p2, p3 = _patch_sources(catalog)
+    async with test_engine.connect() as other:
+        await other.scalar(select(func.pg_advisory_lock_shared(SYNC_LOCK_ID)))
+
+        async def release_later() -> None:
+            await asyncio.sleep(1)
+            await other.execute(text("SELECT pg_advisory_unlock_shared(:i)"), {"i": SYNC_LOCK_ID})
+            await other.commit()
+
+        with p1, p2, p3:
+            async with TestSession() as db:
+                status, _ = await asyncio.gather(
+                    run_sync(db, trigger="SCHEDULED", requested_by=None), release_later()
+                )
+    assert status.status == "OK"
+    assert await _counts([a.id for a in catalog]) == (8, 8)
 
 
 async def _set_status(**fields: Any) -> None:
