@@ -9,7 +9,7 @@ def test_action_keys_match_catalog() -> None:
 
 
 def test_action_catalog_size() -> None:
-    assert len(ACTION_CATALOG) == 37
+    assert len(ACTION_CATALOG) == 38
 
 
 def test_quality_gate_report_is_readable_by_every_role_including_guest() -> None:
@@ -124,3 +124,12 @@ def test_inbox_permission_is_on_for_qa_roles_and_off_for_guest() -> None:
         "qa_manager": True, "qa_analyst": True, "qa_engineer": True, "guest": False,
     }
     assert entry["category"] == "Generale"
+
+
+def test_status_page_refresh_is_open_to_every_role_including_guest() -> None:
+    entry = next(e for e in ACTION_CATALOG if e["key"] == "refresh:status_page")
+    assert entry["label"] == "Status Page: aggiorna applicazione o prodotto"
+    assert entry["category"] == "Release Status"
+    assert entry["defaults"] == {
+        "qa_manager": True, "qa_analyst": True, "qa_engineer": True, "guest": True,
+    }

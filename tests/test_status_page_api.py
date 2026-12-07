@@ -500,3 +500,77 @@ async def test_product_hidden_fields(client: AsyncClient) -> None:
         )
     assert r.status_code == 200
     assert update.await_args.args[2].hidden is False
+
+
+# --- targeted refresh ---------------------------------------------------------------------------
+
+
+def _refresh_result(events: int) -> Any:
+    from app.services.status_page_refresh import RefreshResult
+
+    return RefreshResult(rows=[], read=1, skipped=0, events=events)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("events", "enqueued"), [(2, True), (0, False)])
+async def test_refresh_application_endpoint(
+    client: AsyncClient, events: int, enqueued: bool
+) -> None:
+    app_id = uuid.uuid4()
+    with (
+        patch(
+            "app.services.status_page_refresh.refresh_application",
+            new_callable=AsyncMock,
+            return_value=_refresh_result(events),
+        ) as refresh,
+        patch("app.tasks.sync_status_page._enqueue_enrichment") as enqueue,
+    ):
+        response = await client.post(f"{BASE}/applications/{app_id}/refresh", json={"user": USER})
+    assert response.status_code == 200
+    assert response.json() == []
+    assert refresh.await_args_list[0].args[1] == app_id
+    assert refresh.await_args_list[0].kwargs == {"requested_by": USER}
+    assert enqueue.called is enqueued
+
+
+@pytest.mark.anyio
+async def test_refresh_product_endpoint(client: AsyncClient) -> None:
+    product_id = uuid.uuid4()
+    with (
+        patch(
+            "app.services.status_page_refresh.refresh_product",
+            new_callable=AsyncMock,
+            return_value=_refresh_result(0),
+        ) as refresh,
+        patch("app.tasks.sync_status_page._enqueue_enrichment"),
+    ):
+        response = await client.post(f"{BASE}/products/{product_id}/refresh", json={"user": USER})
+    assert response.status_code == 200
+    assert refresh.await_args_list[0].args[1] == product_id
+
+
+@pytest.mark.anyio
+async def test_refresh_not_found(client: AsyncClient) -> None:
+    from app.services.status_page_refresh import RefreshNotFoundError
+
+    with patch(
+        "app.services.status_page_refresh.refresh_application",
+        new_callable=AsyncMock,
+        side_effect=RefreshNotFoundError("x"),
+    ):
+        response = await client.post(
+            f"{BASE}/applications/{uuid.uuid4()}/refresh", json={"user": USER}
+        )
+    assert response.status_code == 404
+
+
+@pytest.mark.anyio
+async def test_refresh_during_sync(client: AsyncClient) -> None:
+    with patch(
+        "app.services.status_page_refresh.refresh_product",
+        new_callable=AsyncMock,
+        side_effect=StatusPageSyncInProgressError(),
+    ):
+        response = await client.post(f"{BASE}/products/{uuid.uuid4()}/refresh", json={"user": USER})
+    assert response.status_code == 409
+    assert response.json()["detail"] == "Sincronizzazione in corso, riprova tra poco"

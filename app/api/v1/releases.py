@@ -13,6 +13,7 @@ from app.schemas.status_page import (
     ApplicationIn,
     ApplicationOut,
     ApplicationPatch,
+    ApplicationRowOut,
     CheckIn,
     CheckOut,
     DeleteIn,
@@ -29,6 +30,7 @@ from app.schemas.status_page import (
 )
 from app.services import status_page as status_page_svc
 from app.services import status_page_catalog as catalog_svc
+from app.services import status_page_refresh as refresh_svc
 from app.services import status_page_sync as sync_svc
 from app.services.status_page_catalog import (
     CatalogConflictError,
@@ -140,6 +142,55 @@ async def trigger_sync(body: ManualSyncIn, db: DbDep) -> SyncStatusOut:
     logger.info("status_page_sync_dispatched", task_id=task.id, requested_by=body.user)
     await sync_svc.set_sync_task_id(db, task.id)
     return result
+
+
+_REFRESH_RESPONSES: dict[int | str, dict[str, str]] = {
+    404: {"description": "Unknown or hidden application or product"},
+    409: {"description": "A full synchronization is in progress"},
+}
+_REFRESH_BUSY = "Sincronizzazione in corso, riprova tra poco"
+
+
+def _after_refresh(result: refresh_svc.RefreshResult) -> list[ApplicationRowOut]:
+    if result.events:
+        from app.tasks import sync_status_page as sync_tasks
+
+        sync_tasks._enqueue_enrichment()
+    return result.rows
+
+
+@router.post(
+    "/applications/{application_id}/refresh",
+    response_model=list[ApplicationRowOut],
+    responses=_REFRESH_RESPONSES,
+)
+async def refresh_application(
+    application_id: uuid.UUID, body: ManualSyncIn, db: DbDep
+) -> list[ApplicationRowOut]:
+    try:
+        result = await refresh_svc.refresh_application(db, application_id, requested_by=body.user)
+    except refresh_svc.RefreshNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Applicazione non trovata") from exc
+    except StatusPageSyncInProgressError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=_REFRESH_BUSY) from exc
+    return _after_refresh(result)
+
+
+@router.post(
+    "/products/{product_id}/refresh",
+    response_model=list[ApplicationRowOut],
+    responses=_REFRESH_RESPONSES,
+)
+async def refresh_product(
+    product_id: uuid.UUID, body: ManualSyncIn, db: DbDep
+) -> list[ApplicationRowOut]:
+    try:
+        result = await refresh_svc.refresh_product(db, product_id, requested_by=body.user)
+    except refresh_svc.RefreshNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Prodotto non trovato") from exc
+    except StatusPageSyncInProgressError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=_REFRESH_BUSY) from exc
+    return _after_refresh(result)
 
 
 # --- catalog ------------------------------------------------------------------------------------

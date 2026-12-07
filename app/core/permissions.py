@@ -200,6 +200,12 @@ ACTION_CATALOG: list[CatalogEntry] = [
         "defaults": {"qa_manager": True, "qa_analyst": False, "qa_engineer": False, "guest": False},
     },
     {
+        "key": "refresh:status_page",
+        "label": "Status Page: aggiorna applicazione o prodotto",
+        "category": "Release Status",
+        "defaults": {"qa_manager": True, "qa_analyst": True, "qa_engineer": True, "guest": True},
+    },
+    {
         "key": "view:test_lifecycle",
         "label": "Test Lifecycle (visualizza)",
         "category": "Test Lifecycle",
