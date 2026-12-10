@@ -164,7 +164,7 @@ async def _open_working_branch(
     from sqlalchemy import select
 
     from app.models.test_lifecycle import TlFeatureRevision
-    from app.services.test_lifecycle import branch_sync
+    from app.services.test_lifecycle import branch_sync, leftover_branch
     from app.services.test_lifecycle.actors import resolve_actor
     from app.services.test_lifecycle.git_client import TlGitError, TlGitNotConfigured
 
@@ -176,6 +176,7 @@ async def _open_working_branch(
         ).scalar_one()
         await db.rollback()  # no transaction open during the network (and no expired objects)
         actor = await resolve_actor(db, actor_email)
+        branch = await leftover_branch.free_branch(db, client, feature_id, revision_id, branch)
         created = await branch_sync.ensure_branch(client, branch, settings.tl_base_branch)
         await branch_sync.push(db, feature_id, revision_id, actor, client, overwrite=created)
     except (

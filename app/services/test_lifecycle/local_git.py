@@ -16,6 +16,7 @@ import json
 import os
 import subprocess
 import tempfile
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -151,6 +152,10 @@ class LocalGitClient:
         text = _run(self.repo, "cat-file", "blob", spec)
         blob = _run(self.repo, "rev-parse", spec).strip()
         return GitFile(path=path, text=text.lstrip("﻿"), blob_sha=blob)
+
+    async def commit_date(self, sha: str) -> datetime:
+        out = await self._call(_run, self.repo, "show", "-s", "--format=%cI", sha)
+        return datetime.fromisoformat(out.strip())
 
     async def get_file(self, path: str, ref: str) -> GitFile | None:
         return await self._call(self._get_file, path, ref)

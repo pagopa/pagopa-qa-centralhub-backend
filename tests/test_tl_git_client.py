@@ -33,6 +33,23 @@ async def test_head_sha_and_branch_exists():
     assert await c.branch_exists("nope") is False
 
 
+async def test_commit_date_reads_the_committer_date():
+    sha = "a" * 40
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == f"/repos/org/repo/commits/{sha}":
+            return httpx.Response(
+                200, json={"commit": {"committer": {"date": "2026-12-02T19:05:00Z"}}}
+            )
+        return httpx.Response(200, json={"commit": {}})
+
+    c = make_client(handler)
+    when = await c.commit_date(sha)
+    assert when.isoformat() == "2026-12-02T19:05:00+00:00"
+    with pytest.raises(TlGitError):
+        await c.commit_date("b" * 40)
+
+
 async def test_put_file_sends_base64_and_sha():
     seen = {}
 

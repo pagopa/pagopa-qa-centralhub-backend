@@ -22,7 +22,7 @@ from app.models.test_lifecycle import (
 from app.models.user import User
 from app.schemas.test_lifecycle import TlFeatureDetail
 from app.services.test_lifecycle import features as features_svc
-from app.services.test_lifecycle import history
+from app.services.test_lifecycle import history, leftover_branch
 from app.services.test_lifecycle import issues as issues_svc
 from app.services.test_lifecycle.advisory_lock import try_advisory_lock
 from app.services.test_lifecycle.branch_sync_rules import blob_sha
@@ -240,6 +240,8 @@ async def publish_revision(
                         log_safe(revision_id),
                     )
                     return await features_svc.get_feature_detail(db, feature_id, actor.email)
+            # a branch left by a feature that had this code before must not join this PR
+            branch = await leftover_branch.free_branch(db, client, feature_id, revision_id, branch)
             base_sha = await client.head_sha(base)
             branch_existed = await client.branch_exists(branch)
             if not branch_existed:
