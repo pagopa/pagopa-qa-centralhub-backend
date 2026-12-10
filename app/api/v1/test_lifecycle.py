@@ -71,6 +71,7 @@ from app.schemas.test_lifecycle import (
     TlScopeOut,
     TlScopeUpdate,
     TlStepPhraseOut,
+    TlSynopsisOut,
     TlTagCleanup,
     TlTagCleanupApply,
     TlTransitionRequest,
@@ -96,6 +97,7 @@ from app.services.test_lifecycle import repo_path as repo_path_svc
 from app.services.test_lifecycle import restore_header as restore_svc
 from app.services.test_lifecycle import reviews as reviews_svc
 from app.services.test_lifecycle import scopes as scopes_svc
+from app.services.test_lifecycle import synopsis as synopsis_svc
 from app.services.test_lifecycle import tag_cleanup as tag_cleanup_svc
 from app.services.test_lifecycle import test_objects as test_objects_svc
 from app.services.test_lifecycle import workflow as workflow_svc
@@ -1169,6 +1171,23 @@ async def preview_revision(
 ) -> TlPreviewOut:
     try:
         return await reviews_svc.preview(db, feature_id, revision_id)
+    except Exception as exc:
+        raise _translate(exc) from exc
+
+
+@router.post(
+    "/features/{feature_id}/revisions/{revision_id}/synopsis", response_model=TlSynopsisOut
+)
+async def generate_synopsis(
+    feature_id: uuid.UUID, revision_id: uuid.UUID, db: DbDep
+) -> TlSynopsisOut:
+    """Sinossi generata con Gemini dal testo dell'anteprima file; non salva nulla."""
+    try:
+        return await synopsis_svc.generate(db, feature_id, revision_id)
+    except synopsis_svc.SynopsisError as exc:
+        raise HTTPException(
+            status_code=exc.status, detail={"code": exc.code, "message": exc.message}
+        ) from exc
     except Exception as exc:
         raise _translate(exc) from exc
 
