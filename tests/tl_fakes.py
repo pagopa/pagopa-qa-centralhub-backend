@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 from dataclasses import replace
+from datetime import UTC, datetime
 from typing import Any
 
 from app.services.test_lifecycle import git_client as git_client_mod
@@ -31,6 +32,7 @@ class FakeGitClient:
         self._failures: dict[str, TlGitError] = {}
         self._gates: dict[str, tuple[asyncio.Event, asyncio.Event]] = {}
         self.pull_meta: dict[int, dict[str, str]] = {}
+        self.commit_dates: dict[str, datetime] = {}
         self._n = 0
         self.branches[base] = self._commit({})
 
@@ -42,6 +44,7 @@ class FakeGitClient:
     def _commit(self, files: dict[str, tuple[str, str]]) -> str:
         sha = self._sha("commit")
         self.commits[sha] = dict(files)
+        self.commit_dates[sha] = datetime.now(UTC)
         return sha
 
     async def _enter(self, method: str, *args: Any) -> None:
@@ -119,6 +122,12 @@ class FakeGitClient:
         if branch not in self.branches:
             raise TlGitError(422, "Reference does not exist")
         self.branches[branch] = sha
+
+    async def commit_date(self, sha: str) -> datetime:
+        await self._enter("commit_date", sha)
+        if sha not in self.commit_dates:
+            raise TlGitError(404, "Not Found")
+        return self.commit_dates[sha]
 
     async def get_file(self, path: str, ref: str) -> GitFile | None:
         await self._enter("get_file", path, ref)

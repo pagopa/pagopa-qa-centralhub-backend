@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import re
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any, Literal
 from urllib.parse import quote
 
@@ -175,6 +176,14 @@ class TlGitClient:
             f"git/refs/heads/{_ref(branch)}",
             json={"sha": sha, "force": True},
         )
+
+    async def commit_date(self, sha: str) -> datetime:
+        """When the commit `sha` was made (committer date, timezone-aware)."""
+        resp = await self._request("GET", f"commits/{_ref(sha)}")
+        try:
+            return datetime.fromisoformat(_json(resp)["commit"]["committer"]["date"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise TlGitError(502, f"risposta GitHub non valida: {exc}") from exc
 
     async def get_file(self, path: str, ref: str) -> GitFile | None:
         resp = await self._request(

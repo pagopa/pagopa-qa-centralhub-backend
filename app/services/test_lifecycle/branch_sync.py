@@ -28,7 +28,7 @@ from app.schemas.test_lifecycle import TlFeatureDetail
 from app.services.test_lifecycle import features as features_svc
 from app.services.test_lifecycle import git_client as git_client_mod
 from app.services.test_lifecycle import git_import_content as content
-from app.services.test_lifecycle import history
+from app.services.test_lifecycle import history, leftover_branch
 from app.services.test_lifecycle.actors import resolve_actor
 from app.services.test_lifecycle.advisory_lock import try_advisory_lock
 from app.services.test_lifecycle.branch_sync_rules import blob_sha, classify
@@ -66,6 +66,7 @@ class NoGitClient:
         raise TlGitNotConfigured
 
     branch_exists = head_sha = get_file = put_file = delete_file = create_branch = _refuse
+    commit_date = compare = _refuse
 
 
 @dataclass
@@ -211,6 +212,7 @@ async def push(
         assert branch is not None  # noqa: S101 - checked above
         await db.commit()  # row locks released before the network
 
+        branch = await leftover_branch.free_branch(db, client, feature_id, revision_id, branch)
         await ensure_branch(client, branch, settings.tl_base_branch)
         existing = await client.get_file(snap.path, branch)
         same = existing is not None and normalize_text(existing.text) == normalize_text(snap.text)
@@ -413,15 +415,17 @@ async def open_branch_best_effort(
         client = git_client_mod.get_git_client()
     except TlGitNotConfigured:
         return
+    branch = snap.branch
     try:
-        await ensure_branch(client, snap.branch, settings.tl_base_branch)
+        branch = await leftover_branch.free_branch(db, client, feature_id, revision_id, branch)
+        await ensure_branch(client, branch, settings.tl_base_branch)
         base_file = await client.get_file(snap.path, settings.tl_base_branch)
     except (TlGitError, TlGitNotConfigured):
-        logger.warning("working branch %s not opened (created at the first push)", snap.branch)
+        logger.warning("working branch %s not opened (created at the first push)", branch)
         return
     if base_file is None:
         return
     rev = await features_svc._lock_revision(db, feature_id, revision_id)
-    if rev.work_branch == snap.branch and rev.work_file_sha is None:
+    if rev.work_branch == branch and rev.work_file_sha is None:
         rev.work_file_sha = base_file.blob_sha
     await db.commit()
