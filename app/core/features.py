@@ -76,6 +76,13 @@ FEATURE_CATALOG: tuple[FeatureDefinition, ...] = (
         "external": False,
     },
     {
+        "key": "pagopa_numbers",
+        "label": "pagoPA in numeri",
+        "route": "/pagopa-in-numeri",
+        "action": "view:pagopa_numbers",
+        "external": False,
+    },
+    {
         "key": "dq_catalog",
         "label": "Catalogo Controlli",
         "route": "/data-quality/catalog",
@@ -148,6 +155,6 @@ FEATURE_CATALOG: tuple[FeatureDefinition, ...] = (
 )
 
 # Features that are hidden until a superadmin enables them (no DB row = disabled).
-DEFAULT_DISABLED_FEATURES = frozenset({"test_lifecycle"})
+DEFAULT_DISABLED_FEATURES = frozenset({"test_lifecycle", "pagopa_numbers"})
 
 FEATURE_KEYS = frozenset(feature["key"] for feature in FEATURE_CATALOG)

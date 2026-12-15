@@ -19,6 +19,7 @@ from app.api.v1 import (
     meta,
     notifications,
     overview,
+    pagopa_numbers,
     perf,
     psp_fee,
     quality_gate,
@@ -46,6 +47,7 @@ router.include_router(runs.router, prefix="/runs", tags=["runs"])
 router.include_router(features.router, prefix="/features", tags=["features"])
 router.include_router(psp_fee.router, prefix="/psp-fees", tags=["psp-fees"])
 router.include_router(gpd_position.router, prefix="/gpd-position", tags=["gpd-position"])
+router.include_router(pagopa_numbers.router, prefix="/pagopa-in-numeri", tags=["pagopa-in-numeri"])
 router.include_router(sanp_health.router, prefix="/sanp-health", tags=["sanp-health"])
 router.include_router(ea.router, prefix="/ea", tags=["ea-map"])
 router.include_router(coverage.router, prefix="/coverage", tags=["coverage"])
