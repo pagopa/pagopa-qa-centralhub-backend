@@ -90,6 +90,11 @@ microservice-chart:
     JIRA_BASE_URL: "https://pagopa.atlassian.net"
     JIRA_EMAIL: "cristiano.sticca@pagopa.it"
     PSP_FEE_JSON_URL: "https://pagopa-afm-p-st-fee.s3.eu-central-1.amazonaws.com/output_elenco_servizi.json"
+    # pagoPA in numeri: JSON scritti ogni giorno dal job nel container (vedi README)
+    PBTN_BLOB_ACCOUNT_URL: "https://pagopauitncoresftpsa.blob.core.windows.net"
+    PBTN_BLOB_CONTAINER: "pagopa-by-the-numbers"
+    PBTN_DOMAINS: "biz_event,fatturazione,gpd,gpd_top_10_enti,pan_top_10_enti,psp_kpi"
+    PBTN_CACHE_TTL_S: "900"
     OTEL_EXPORTER_OTLP_ENDPOINT: ""
     OTEL_SERVICE_NAME: "qa-centralhub-backend"
     SUPERSET_MAIN_DASHBOARD_ID: "2"
@@ -137,6 +142,8 @@ microservice-chart:
     GEMINI_API_KEY: "qa-centralhub-gemini-api-key"
     # Provision this secret in Key Vault before deploying this configuration.
     GROQ_API_KEY: "qa-centralhub-groq-api-key"
+    # SAS del container pagopa-by-the-numbers (lettura). Il segreto deve esistere nel Key Vault.
+    PBTN_BLOB_SAS_TOKEN: "core-sftp-pagopa-by-the-numbers-sas-token"
    
 
   keyvault:

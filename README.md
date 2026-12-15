@@ -282,6 +282,23 @@ Snapshot giornalieri delle posizioni debitorie GPD, sincronizzati dai run del wo
 
 Vedi `../README.md` per il dettaglio dell'algoritmo di sync.
 
+### pagoPA in numeri
+
+Vista direzionale "pagoPA in numeri" (pagoPA by the Numbers). Un job giornaliero scrive, per ogni dominio di `PBTN_DOMAINS`, un JSON di risultati nel container `PBTN_BLOB_CONTAINER` dello storage account `PBTN_BLOB_ACCOUNT_URL`:
+
+- dati (`PBTN_DATA_BLOB_PATTERN`, default `{domain}_results.json`): `{"queries": [{"query-data-id": "...", "valori": [{...}]}]}`
+- query, facoltativo (`PBTN_QUERIES_BLOB_PATTERN`, default `queries_{domain}.json`): `{"queries": [{"query-data-id": "...", "sql": "..."}]}`. Se manca (404) il dominio è servito senza SQL.
+
+Domini attuali: `biz_event`, `fatturazione`, `gpd`, `gpd_top_10_enti`, `pan_top_10_enti`, `psp_kpi`.
+
+`app/services/pagopa_numbers.py` legge i file con una GET sull'URL con SAS (`PBTN_BLOB_SAS_TOKEN`, da Key Vault: segreto `core-sftp-pagopa-by-the-numbers-sas-token`), li unisce per `query-data-id` e tiene il risultato in cache per `PBTN_CACHE_TTL_S` secondi. Se un dominio non si legge, viene servita l'ultima copia buona marcata `stale`. Il SAS non compare mai in log, errori o risposte. Il `query-data-id` è la chiave con cui il frontend colloca ogni valore.
+
+- `GET /api/v1/pagopa-in-numeri`: tutti i dataset per `query-data-id`, con lo stato e la data di aggiornamento di ogni dominio (503 se manca il SAS)
+- `GET /api/v1/pagopa-in-numeri/datasets/{query_data_id}`: un solo dataset (404 se non esiste)
+- `POST /api/v1/pagopa-in-numeri/refresh`: rilegge subito i file
+
+La voce di menu (`pagopa_numbers`, permesso `view:pagopa_numbers`) è disattivata di default: la abilita un superadmin da Impostazioni.
+
 ### SANP Health
 
 SANP Health importa dal repository `pagopa/pagopa-api` i report del workflow GitHub Actions `daily_api_spec_drift_detector.yaml`. Il deployment deve fornire `GITHUB_TOKEN` con permesso repository **Actions: Read**. Il polling Celery Beat viene eseguito ogni ora e conserva i run completati negli ultimi sette giorni; i risultati MAIN sono esclusi.

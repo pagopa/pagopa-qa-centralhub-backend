@@ -139,6 +139,27 @@ class Settings(BaseSettings):
         "https://pagopa-afm-p-st-fee.s3.eu-central-1.amazonaws.com/output_elenco_servizi.json"
     )
 
+    # pagoPA in numeri (pagoPA by the Numbers): a daily job writes, per domain, a JSON with the
+    # queries and a JSON with their results into this container. The SAS token comes from Key
+    # Vault (secret core-sftp-pagopa-by-the-numbers-sas-token) and is never logged.
+    pbtn_blob_account_url: str = "https://pagopauitncoresftpsa.blob.core.windows.net"
+    pbtn_blob_container: str = "pagopa-by-the-numbers"
+    pbtn_blob_sas_token: str = ""
+    # Comma-separated domains; each has a data blob and an optional queries blob (SQL only).
+    pbtn_domains: str = (
+        "biz_event,fatturazione,gpd,gpd_top_10_enti,pan_top_10_enti,psp_kpi"
+    )
+    pbtn_queries_blob_pattern: str = "queries_{domain}.json"
+    pbtn_data_blob_pattern: str = "{domain}_results.json"
+    pbtn_cache_ttl_s: float = 900.0
+    # Development only: read the JSON files from this local folder instead of Blob Storage.
+    pbtn_local_dir: str = ""
+    pbtn_http_timeout_s: float = 30.0
+
+    @property
+    def pbtn_domain_list(self) -> list[str]:
+        return [part.strip() for part in self.pbtn_domains.split(",") if part.strip()]
+
     superset_main_dashboard_id: str = "1"
     superset_url: str = "http://localhost:8088"
     superset_guest_username: str = "service"
