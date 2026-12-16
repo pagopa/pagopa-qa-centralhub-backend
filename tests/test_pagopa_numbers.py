@@ -39,6 +39,7 @@ def _configured(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.setattr(settings, "pbtn_domains", "biz_event")
     monkeypatch.setattr(settings, "pbtn_cache_ttl_s", 900.0)
     monkeypatch.setattr(settings, "pbtn_local_dir", "")
+    monkeypatch.setattr(settings, "pbtn_blob_prefix", "")
     svc.reset_cache()
     yield
     svc.reset_cache()
@@ -204,3 +205,28 @@ def test_feature_and_permission_registered() -> None:
     assert feature["route"] == "/pagopa-in-numeri"
     assert feature["action"] in ACTION_KEYS
     assert "pagopa_numbers" in DEFAULT_DISABLED_FEATURES
+
+
+async def test_blobs_are_read_under_the_configured_prefix(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(settings, "pbtn_blob_prefix", "dp-pagopa-by-the-numbers/")
+    calls: list[str] = []
+    _serve(monkeypatch, {"biz_event_results.json": DATA}, calls)
+    snapshot = await svc.get_snapshot()
+    assert snapshot.domains[0].ok is True
+    assert all(
+        path.startswith("/pagopa-by-the-numbers/dp-pagopa-by-the-numbers/") for path in calls
+    )
+
+
+async def test_missing_data_file_is_reported_as_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(settings, "pbtn_domains", "biz_event,gpd")
+    calls: list[str] = []
+    _serve(monkeypatch, {"biz_event_results.json": DATA, "gpd_results.json": "{not json"}, calls)
+    by_domain = {s.domain: s for s in (await svc.get_snapshot()).domains}
+    assert by_domain["biz_event"].ok and not by_domain["biz_event"].missing
+    assert by_domain["gpd"].missing is False  # unreadable, not absent
+
+    svc.reset_cache()
+    _serve(monkeypatch, {"biz_event_results.json": DATA}, calls)
+    by_domain = {s.domain: s for s in (await svc.get_snapshot()).domains}
+    assert by_domain["gpd"].ok is False and by_domain["gpd"].missing is True

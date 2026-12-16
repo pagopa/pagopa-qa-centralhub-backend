@@ -145,10 +145,10 @@ class Settings(BaseSettings):
     pbtn_blob_account_url: str = "https://pagopauitncoresftpsa.blob.core.windows.net"
     pbtn_blob_container: str = "pagopa-by-the-numbers"
     pbtn_blob_sas_token: str = ""
+    # Virtual folder inside the container where the job writes the files ("" = container root).
+    pbtn_blob_prefix: str = "dp-pagopa-by-the-numbers/"
     # Comma-separated domains; each has a data blob and an optional queries blob (SQL only).
-    pbtn_domains: str = (
-        "biz_event,fatturazione,gpd,gpd_top_10_enti,pan_top_10_enti,psp_kpi"
-    )
+    pbtn_domains: str = "biz_event,fatturazione,gpd,gpd_top_10_enti,pan_top_10_enti,psp_kpi"
     pbtn_queries_blob_pattern: str = "queries_{domain}.json"
     pbtn_data_blob_pattern: str = "{domain}_results.json"
     pbtn_cache_ttl_s: float = 900.0

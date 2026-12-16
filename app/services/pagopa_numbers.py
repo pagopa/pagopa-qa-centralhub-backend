@@ -66,6 +66,8 @@ class DomainStatus:
     stale: bool
     data_updated_at: datetime | None
     error: str | None = None
+    # The data file is not in the container yet (HTTP 404): expected while the job is rolled out.
+    missing: bool = False
 
 
 @dataclass
@@ -98,7 +100,9 @@ def _blob_url(blob_name: str) -> str:
     base = settings.pbtn_blob_account_url.rstrip("/")
     container = quote(settings.pbtn_blob_container, safe="")
     sas = settings.pbtn_blob_sas_token.lstrip("?")
-    return f"{base}/{container}/{quote(blob_name, safe='')}?{sas}"
+    prefix = settings.pbtn_blob_prefix.strip("/")
+    path = f"{prefix}/{blob_name}" if prefix else blob_name
+    return f"{base}/{container}/{quote(path, safe='/')}?{sas}"
 
 
 def _read_local(blob_name: str) -> tuple[Any, datetime | None]:
@@ -228,8 +232,16 @@ async def _build_snapshot() -> Snapshot:
             logger.warning("pbtn_domain_failed", domain=domain, error=error)
             previous = _domain_cache.get(domain)
             if previous is None:
+                missing = isinstance(result, PbtnSourceError) and result.status_code == 404
                 statuses.append(
-                    DomainStatus(domain, ok=False, stale=False, data_updated_at=None, error=error)
+                    DomainStatus(
+                        domain,
+                        ok=False,
+                        stale=False,
+                        data_updated_at=None,
+                        error=error,
+                        missing=missing,
+                    )
                 )
                 continue
             current = _DomainResult(
