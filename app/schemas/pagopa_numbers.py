@@ -24,6 +24,7 @@ class PbtnDomainStatusOut(BaseModel):
     stale: bool
     data_updated_at: datetime | None
     error: str | None
+    missing: bool = False
 
 
 class PbtnSnapshotOut(BaseModel):
