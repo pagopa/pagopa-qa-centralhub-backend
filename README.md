@@ -289,7 +289,7 @@ Vista direzionale "pagoPA in numeri" (pagoPA by the Numbers). Un job giornaliero
 - dati (`PBTN_DATA_BLOB_PATTERN`, default `{domain}_results.json`): `{"queries": [{"query-data-id": "...", "valori": [{...}]}]}`
 - query, facoltativo (`PBTN_QUERIES_BLOB_PATTERN`, default `queries_{domain}.json`): `{"queries": [{"query-data-id": "...", "sql": "..."}]}`. Se manca (404) il dominio è servito senza SQL.
 
-Domini attuali: `biz_event`, `fatturazione`, `gpd`, `gpd_top_10_enti`, `pan_top_10_enti`, `psp_kpi`.
+Domini attuali: `biz_event`, `panoramica`, `fatturazione`, `gpd`, `gpd_top_10_enti`, `pan_top_10_enti`, `psp_kpi`.
 
 `app/services/pagopa_numbers.py` legge i file con una GET sull'URL con SAS (`PBTN_BLOB_SAS_TOKEN`, da Key Vault: segreto `core-sftp-pagopa-by-the-numbers-sas-token`), li unisce per `query-data-id` e tiene il risultato in cache per `PBTN_CACHE_TTL_S` secondi. Se un dominio non si legge, viene servita l'ultima copia buona marcata `stale`; se il file dati non esiste ancora (404) il dominio è marcato `missing`, e il frontend lo mostra come "in arrivo" e non come errore. Il SAS non compare mai in log, errori o risposte. Il `query-data-id` è la chiave con cui il frontend colloca ogni valore.
 

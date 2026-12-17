@@ -230,3 +230,18 @@ async def test_missing_data_file_is_reported_as_missing(monkeypatch: pytest.Monk
     _serve(monkeypatch, {"biz_event_results.json": DATA}, calls)
     by_domain = {s.domain: s for s in (await svc.get_snapshot()).domains}
     assert by_domain["gpd"].ok is False and by_domain["gpd"].missing is True
+
+
+async def test_id_written_by_two_domains_keeps_the_first(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(settings, "pbtn_domains", "biz_event,panoramica")
+    other = {"queries": [{"query-data-id": "solo_dati", "valori": [{"n": 99}]}]}
+    calls: list[str] = []
+    _serve(monkeypatch, {"panoramica_results.json": other}, calls)
+    snapshot = await svc.get_snapshot()
+    assert snapshot.datasets["solo_dati"].domain == "panoramica"
+
+    svc.reset_cache()
+    _serve(monkeypatch, {"biz_event_results.json": DATA, "panoramica_results.json": other}, calls)
+    snapshot = await svc.get_snapshot()
+    assert snapshot.datasets["solo_dati"].domain == "biz_event"
+    assert snapshot.datasets["solo_dati"].rows == [{"n": 1}, {"n": 2}]
