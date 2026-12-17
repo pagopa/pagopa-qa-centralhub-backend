@@ -257,7 +257,10 @@ async def _build_snapshot() -> Snapshot:
         statuses.append(current.status)
         for qid, dataset in current.datasets.items():
             if qid in datasets:
-                logger.warning("pbtn_duplicate_query_data_id", query_data_id=qid, domain=domain)
+                # Some ids are written by two domains (panoramica repeats biz_event totals): the
+                # first domain in PBTN_DOMAINS wins; warn only when the two copies disagree.
+                if datasets[qid].rows != dataset.rows:
+                    logger.warning("pbtn_duplicate_query_data_id", query_data_id=qid, domain=domain)
                 continue
             datasets[qid] = dataset
 
