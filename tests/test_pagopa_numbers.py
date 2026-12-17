@@ -245,3 +245,39 @@ async def test_id_written_by_two_domains_keeps_the_first(monkeypatch: pytest.Mon
     snapshot = await svc.get_snapshot()
     assert snapshot.datasets["solo_dati"].domain == "biz_event"
     assert snapshot.datasets["solo_dati"].rows == [{"n": 1}, {"n": 2}]
+
+
+@pytest.mark.asyncio
+async def test_logs_explain_failures_without_the_signature(monkeypatch: pytest.MonkeyPatch) -> None:
+    from structlog.testing import capture_logs
+
+    monkeypatch.setattr(settings, "pbtn_blob_prefix", "dp-pagopa-by-the-numbers/")
+    monkeypatch.setattr(
+        settings,
+        "pbtn_blob_sas_token",
+        "sv=2024-01-01&sr=c&sp=rl&se=2027-01-31&sig=SECRET-SIGNATURE",
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            404, headers={"x-ms-error-code": "BlobNotFound", "x-ms-request-id": "req-1"}
+        )
+
+    monkeypatch.setattr(svc, "_transport", httpx.MockTransport(handler))
+    with capture_logs() as logs:
+        snapshot = await svc.get_snapshot()
+
+    status = snapshot.domains[0]
+    assert status.missing is True
+    assert status.error == "dp-pagopa-by-the-numbers/biz_event_results.json: HTTP 404 BlobNotFound"
+    assert "SECRET" not in repr(logs)
+    config = next(e for e in logs if e["event"] == "pbtn_config")
+    assert config["prefix"] == "dp-pagopa-by-the-numbers/"
+    assert config["sas_permissions"] == "rl" and config["sas_expiry"] == "2027-01-31"
+    fetch = next(
+        e for e in logs if e["event"] == "pbtn_blob_fetch" and e["blob"].endswith("_results.json")
+    )
+    assert fetch["status"] == 404 and fetch["error_code"] == "BlobNotFound"
+    assert fetch["request_id"] == "req-1"
+    built = next(e for e in logs if e["event"] == "pbtn_snapshot_built")
+    assert built["missing"] == ["biz_event"]

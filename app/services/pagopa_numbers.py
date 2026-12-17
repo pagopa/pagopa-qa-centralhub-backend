@@ -22,7 +22,7 @@ from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote, urlsplit
 
 import httpx
 import structlog
@@ -96,13 +96,53 @@ def reset_cache() -> None:
     _domain_cache.clear()
 
 
+def _blob_path(blob_name: str) -> str:
+    """Path of the blob inside the container (prefix included): safe to log."""
+    prefix = settings.pbtn_blob_prefix.strip("/")
+    return f"{prefix}/{blob_name}" if prefix else blob_name
+
+
 def _blob_url(blob_name: str) -> str:
     base = settings.pbtn_blob_account_url.rstrip("/")
     container = quote(settings.pbtn_blob_container, safe="")
     sas = settings.pbtn_blob_sas_token.lstrip("?")
-    prefix = settings.pbtn_blob_prefix.strip("/")
-    path = f"{prefix}/{blob_name}" if prefix else blob_name
-    return f"{base}/{container}/{quote(path, safe='/')}?{sas}"
+    return f"{base}/{container}/{quote(_blob_path(blob_name), safe='/')}?{sas}"
+
+
+def _sas_summary() -> dict[str, str | None]:
+    """The SAS fields that help diagnose a 403/404, never the signature (``sig``)."""
+    fields = parse_qs(settings.pbtn_blob_sas_token.lstrip("?"))
+
+    def first(key: str) -> str | None:
+        values = fields.get(key)
+        return values[0] if values else None
+
+    return {
+        "sas_resource": first("sr"),
+        "sas_permissions": first("sp"),
+        "sas_start": first("st"),
+        "sas_expiry": first("se"),
+        "sas_has_signature": "yes" if first("sig") else "no",
+    }
+
+
+def _log_config(domains: list[str]) -> None:
+    """Logged at every reload, so the pod logs show what the backend is really reading."""
+    if settings.pbtn_local_dir:
+        logger.info("pbtn_config", source="local_dir", local_dir=settings.pbtn_local_dir)
+    else:
+        logger.info(
+            "pbtn_config",
+            source="blob",
+            account_host=urlsplit(settings.pbtn_blob_account_url).hostname,
+            container=settings.pbtn_blob_container,
+            prefix=settings.pbtn_blob_prefix,
+            data_blob_pattern=settings.pbtn_data_blob_pattern,
+            queries_blob_pattern=settings.pbtn_queries_blob_pattern,
+            sas_set=bool(settings.pbtn_blob_sas_token),
+            **_sas_summary(),
+        )
+    logger.info("pbtn_domains", domains=domains, cache_ttl_s=settings.pbtn_cache_ttl_s)
 
 
 def _read_local(blob_name: str) -> tuple[Any, datetime | None]:
@@ -120,13 +160,31 @@ def _read_local(blob_name: str) -> tuple[Any, datetime | None]:
 async def _fetch_blob(client: httpx.AsyncClient, blob_name: str) -> tuple[Any, datetime | None]:
     if settings.pbtn_local_dir:
         return _read_local(blob_name)
+    path = _blob_path(blob_name)
+    started = time.monotonic()
     try:
         response = await client.get(_blob_url(blob_name))
     except httpx.HTTPError as exc:
         # str(exc) may contain the URL: report only the error type.
-        raise PbtnSourceError(f"{blob_name}: {type(exc).__name__}") from None
+        logger.warning("pbtn_blob_request_failed", blob=path, error=type(exc).__name__)
+        raise PbtnSourceError(f"{path}: {type(exc).__name__}") from None
+    # Azure explains every failure in x-ms-error-code (BlobNotFound, ContainerNotFound,
+    # AuthenticationFailed, AuthorizationFailure, ...): log it with the request id.
+    error_code = response.headers.get("x-ms-error-code")
+    log = logger.info if response.status_code == 200 else logger.warning
+    log(
+        "pbtn_blob_fetch",
+        blob=path,
+        status=response.status_code,
+        error_code=error_code,
+        request_id=response.headers.get("x-ms-request-id"),
+        last_modified=response.headers.get("last-modified"),
+        content_length=response.headers.get("content-length"),
+        elapsed_ms=round((time.monotonic() - started) * 1000),
+    )
     if response.status_code != 200:
-        raise PbtnSourceError(f"{blob_name}: HTTP {response.status_code}", response.status_code)
+        detail = f" {error_code}" if error_code else ""
+        raise PbtnSourceError(f"{path}: HTTP {response.status_code}{detail}", response.status_code)
     try:
         payload = response.json()
     except ValueError:
@@ -213,6 +271,7 @@ async def _build_snapshot() -> Snapshot:
     for domain in domains:
         if not DOMAIN_RE.match(domain):
             raise PbtnNotConfiguredError(f"pagoPA in numeri: invalid domain {domain!r}")
+    _log_config(domains)
 
     async with httpx.AsyncClient(
         timeout=settings.pbtn_http_timeout_s, transport=_transport
@@ -264,6 +323,14 @@ async def _build_snapshot() -> Snapshot:
                 continue
             datasets[qid] = dataset
 
+    logger.info(
+        "pbtn_snapshot_built",
+        ok=[s.domain for s in statuses if s.ok],
+        stale=[s.domain for s in statuses if s.stale],
+        missing=[s.domain for s in statuses if s.missing],
+        failed=[s.domain for s in statuses if not s.ok and not s.stale and not s.missing],
+        datasets=len(datasets),
+    )
     return Snapshot(fetched_at=datetime.now(UTC), domains=statuses, datasets=datasets)
 
 
