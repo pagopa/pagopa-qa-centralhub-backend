@@ -10,6 +10,7 @@ from app.tasks import (
     celery_app,
     recompute_flaky_scores,  # noqa: F401  (registers the task with celery_app)
     sync_ea,  # noqa: F401  (registers the task with celery_app)
+    sync_ea_apim,  # noqa: F401  (registers the task with celery_app)
     sync_gpd_position,  # noqa: F401  (registers the task with celery_app)
     sync_nrt_ticket_status,  # noqa: F401  (registers the task with celery_app)
     sync_psp_fee,  # noqa: F401  (registers the task with celery_app)
@@ -69,6 +70,15 @@ celery_app.conf.beat_schedule = {
     "sync-ea-map-weekly": {
         "task": "app.tasks.sync_ea.sync_ea",
         "schedule": crontab(minute=17, hour=4, day_of_week="mon"),  # lunedì 04:17 UTC
+    },
+    # APIM map: no-ops while the ea_apim feature (and, for live, EA_APIM_LIVE_ENABLED) is off
+    "sync-ea-apim-code-weekly": {
+        "task": "app.tasks.sync_ea_apim.sync_ea_apim_code",
+        "schedule": crontab(minute=17, hour=5, day_of_week="mon"),  # lunedì 05:17 UTC
+    },
+    "sync-ea-apim-live-daily": {
+        "task": "app.tasks.sync_ea_apim.sync_ea_apim_live",
+        "schedule": crontab(minute=47, hour=5),  # ogni giorno 05:47 UTC
     },
     "dispatch-messages": {
         "task": "app.tasks.messaging.dispatch_messages",

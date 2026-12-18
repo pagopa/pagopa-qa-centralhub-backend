@@ -98,6 +98,12 @@ class Settings(BaseSettings):
     # and subscription ids are never ingested, see docs/ea-map/DESIGN-infra.md §4)
     ea_infra_include_network_details: bool = False
 
+    # EA Map, APIM map (docs/ea-map/DESIGN-apim.md). The live reading of the three APIMs runs
+    # only where enabled (the UAT instance) and needs Reader on them for the pod identity.
+    # Subscriptions as "dev=<id>,uat=<id>,prod=<id>": ids stay in configuration, never in data.
+    ea_apim_live_enabled: bool = False
+    ea_apim_live_subscriptions: str = ""
+
     # Bootstrap defaults; runtime choices are stored in ea_assistant_settings.
     ea_assistant_provider: str = "gemini"
     groq_api_key: str = ""

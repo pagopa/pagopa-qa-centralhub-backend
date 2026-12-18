@@ -459,6 +459,18 @@ La stessa sync legge il Terraform di `pagopa/pagopa-infra`, `pagopa/pagopa-infra
 
 Endpoint: `GET /api/v1/ea/infra?env=prod|uat|dev` (risorse, link, alert, action group e canali dell'ambiente), `GET /api/v1/ea/infra/resources/{id}` (dettaglio con link entranti e uscenti); `GET /nodes/{id}` include `infra`, le risorse collegate al nodo.
 
+#### Mappa APIM (tab "APIM")
+
+Prodotti → API → servizio backend degli APIM dev/uat/prod, dal Terraform di `pagopa-infra` e delle cartelle `infra/` dei componenti, verificati sui values Helm e confrontati con la configurazione deployata. Design in `docs/ea-map/DESIGN-apim.md`; la logica viene dallo strumento `apim-map` di un collega. È una funzione separata: tabelle proprie (`ea_apim_*`, migrazione `0055`), codice in `app/services/ea/apim/`, nessuna scrittura sulle tabelle della EA Map.
+
+- **Feature `ea_apim`**, spenta di default: finché è spenta gli endpoint rispondono 404, i job non fanno nulla e il frontend non mostra né la tab né la sezione nella scheda componente.
+- **Job del codice** (`sync_ea_apim_code`, lunedì 05:17 UTC, lock 674): repo = `pagopa-infra` + componenti attivi della mappa; un repo si rilegge solo se ha push dopo lo snapshot o cambia `EXTRACTOR_VERSION`; i file chiesti da `templatefile()`/`file()` si scaricano in un secondo giro.
+- **Job live** (`sync_ea_apim_live`, ogni giorno 05:47 UTC, lock 675): sola lettura ARM dei tre APIM con la workload identity. Attivo solo con `EA_APIM_LIVE_ENABLED=true` (istanza UAT) e `EA_APIM_LIVE_SUBSCRIPTIONS="dev=<id>,uat=<id>,prod=<id>"`; serve il ruolo Reader sui tre APIM. I named value segreti non vengono letti; un valore segreto nei dati blocca il salvataggio di quell'ambiente.
+- **Dati sensibili**: IP sostituiti da `ip-<hash>` (HMAC con `ENCRYPTION_KEY`) e GUID mascherati prima del salvataggio.
+- **Lettura**: codice e live sono uniti alla richiesta (differenze mai salvate); collegamento ai componenti tramite il repo dei values Helm o il repo che definisce l'API, area dal prodotto del componente.
+
+Endpoint: `GET /api/v1/ea/apim?env=`, `GET /api/v1/ea/apim/components/{node_id}`, `GET /api/v1/ea/apim/runs`, `POST /api/v1/ea/apim/sync {"kind": "code"|"live"}`.
+
 ### Auth & RBAC
 
 L'autenticazione (Google SSO) e l'enforcement dei permessi avvengono lato `qa-hub-frontend`; il backend espone i dati su cui si basa la RBAC e resta volutamente "open" (nessun middleware di auth sulle route API).

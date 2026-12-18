@@ -104,6 +104,15 @@ FEATURE_CATALOG: tuple[FeatureDefinition, ...] = (
         "external": False,
     },
     {
+        # EA Map tab and component section (docs/ea-map/DESIGN-apim.md): no route of its own,
+        # so access to /ea-map does not depend on it
+        "key": "ea_apim",
+        "label": "EA Map · APIM",
+        "route": "/ea-map",
+        "action": "view:ea_map",
+        "external": False,
+    },
+    {
         "key": "docs",
         "label": "Docs & Decks",
         "route": "/docs",
@@ -155,6 +164,6 @@ FEATURE_CATALOG: tuple[FeatureDefinition, ...] = (
 )
 
 # Features that are hidden until a superadmin enables them (no DB row = disabled).
-DEFAULT_DISABLED_FEATURES = frozenset({"test_lifecycle", "pagopa_numbers"})
+DEFAULT_DISABLED_FEATURES = frozenset({"test_lifecycle", "pagopa_numbers", "ea_apim"})
 
 FEATURE_KEYS = frozenset(feature["key"] for feature in FEATURE_CATALOG)
