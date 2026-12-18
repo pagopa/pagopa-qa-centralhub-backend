@@ -7,10 +7,10 @@ import io
 import re
 import uuid
 
-from sqlalchemy import exists, func, or_, select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.test_lifecycle import TlRequirement, TlRequirementSync, TlScope, TlTestObject
+from app.models.test_lifecycle import TlRequirementSync, TlScope, TlTestObject
 from app.schemas.test_lifecycle import (
     TlContributingScope,
     TlImportanceCount,
@@ -161,6 +161,7 @@ async def build_detail(
     return TlTraceDetail(
         **card.model_dump(),
         reference_env=test_object.reference_env,
+        result_sources=list(test_object.result_sources or []),
         initiative_summaries=_initiative_summaries(rows),
         contributing_scopes=[
             TlContributingScope(id=c.id, code=c.code, name=c.name) for c in contributors
@@ -278,17 +279,9 @@ def _radar(
 
 
 async def build_cards(db: AsyncSession) -> list[TlTraceCard]:
-    """One card per test object that has a scope linked or requirements."""
-    in_use = or_(
-        exists().where(TlScope.test_object_id == TlTestObject.id),
-        exists().where(TlRequirement.test_object_id == TlTestObject.id),
-    )
+    """One card per traceability object, empty ones included (just created, scopes to link)."""
     objects = list(
-        (
-            await db.execute(
-                select(TlTestObject).where(in_use).order_by(func.lower(TlTestObject.name))
-            )
-        ).scalars()
+        (await db.execute(select(TlTestObject).order_by(func.lower(TlTestObject.name)))).scalars()
     )
     fields = set(TlTraceCard.model_fields)
     cards = []

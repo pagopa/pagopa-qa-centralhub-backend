@@ -219,21 +219,27 @@ class TraceResults:
 
 
 async def latest_run_ids(
-    db: AsyncSession, test_object_name: str
-) -> dict[tuple[str, str], uuid.UUID]:
-    """The latest run of each (test type, environment) of a test object, across suite versions.
+    db: AsyncSession, test_object_names: list[str]
+) -> dict[tuple[str, str, str], uuid.UUID]:
+    """The latest run of each (test object name, test type, environment), across suite versions.
 
-    Only these runs feed the results: a scenario that is not in them has no result, whatever it
-    did in an older run.
+    `test_object_names`: the `result_sources` of the traceability object, each with its own
+    latest runs. Only these runs feed the results: a scenario that is not in them has no result,
+    whatever it did in an older run.
     """
+    names = sorted({n.lower() for n in test_object_names if n})
+    if not names:
+        return {}
+    suite_name = func.lower(TestSuite.test_object)
     rows = (
         await db.execute(
-            select(TestSuite.test_type, TestRun.env, TestRun.id)
+            select(suite_name, TestSuite.test_type, TestRun.env, TestRun.id)
             .join(TestRun, TestRun.suite_id == TestSuite.id)
-            .where(func.lower(TestSuite.test_object) == test_object_name.lower())
+            .where(suite_name.in_(names))
             .where(TestRun.env.is_not(None))
-            .distinct(TestSuite.test_type, TestRun.env)
+            .distinct(suite_name, TestSuite.test_type, TestRun.env)
             .order_by(
+                suite_name,
                 TestSuite.test_type,
                 TestRun.env,
                 TestRun.timestamp_start.desc().nulls_last(),
@@ -241,7 +247,9 @@ async def latest_run_ids(
             )
         )
     ).all()
-    return {(test_type, nrt._value(env)): run_id for test_type, env, run_id in rows}
+    return {
+        (name, test_type, nrt._value(env)): run_id for name, test_type, env, run_id in rows
+    }
 
 
 def _state(passed: int, total: int, with_result: int, failed: int, broken: int) -> str:
@@ -306,8 +314,8 @@ async def results_by_requirement(
                     seen.setdefault(ref.scenario_id, ref)
         pools[req.code.lower()] = list(seen.values())
 
-    latest_runs = await latest_run_ids(db, test_object.name)
-    envs = {run_env for (_, run_env) in latest_runs}
+    latest_runs = await latest_run_ids(db, list(test_object.result_sources or []))
+    envs = {run_env for (_, _, run_env) in latest_runs}
     scenario_ids = list({ref.scenario_id for pool in pools.values() for ref in pool})
     scenario_tags = await nrt._tag_map(db, scenario_ids)
     code_variants = {v for r in requirements for v in (r.code, r.code.lower(), r.code.upper())}

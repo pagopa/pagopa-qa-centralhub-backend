@@ -107,6 +107,21 @@ def _check_test_object(value: str | None) -> str | None:
     return value or None
 
 
+# a declared test object name: the spelling the test results will carry (e.g. `fdr3`, `POS e2e`)
+_TEST_OBJECT_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._-]{0,99}")
+MAX_RESULT_SOURCES = 20
+
+
+def _check_new_test_object_name(value: str) -> str:
+    value = " ".join(value.split())
+    if not _TEST_OBJECT_NAME_RE.fullmatch(value):
+        raise ValueError(
+            "Il nome del test object deve iniziare con una lettera o una cifra e contenere solo "
+            "lettere, cifre, spazi, punti, trattini e underscore (al massimo 100 caratteri)"
+        )
+    return value
+
+
 def _check_component(value: str | None) -> str | None:
     if value is None:
         return None
@@ -179,22 +194,42 @@ class TlScopeUpdate(BaseModel):
 
 
 class TlTestObjectOut(BaseModel):
-    """A component under test: `id` is None while no scope or requirement uses it yet."""
+    """A traceability object (`id` set) or a name only known from the test results or the Status
+    Page (`id` None)."""
 
     id: uuid.UUID | None = None
     name: str
     scope_count: int = 0
     reference_env: str | None = None
+    # the test suite names whose results count for this object
+    result_sources: list[str] = []
+    # some test results carry this name (a row: one of its result sources)
+    has_runs: bool = False
+
+
+class TlTestObjectCreate(BaseModel):
+    """An empty traceability object, linked to scopes and suites afterwards."""
+
+    name: str
+
+    _validate_name = field_validator("name")(_check_new_test_object_name)
 
 
 class TlTestObjectPatch(BaseModel):
-    """Only the fields sent are changed. `name` must be a candidate; if a test object with that
-    name already exists the two are merged."""
+    """Only the fields sent are changed. A new `name` renames the object; if one with that name
+    already exists the two are merged. `result_sources` replaces the list: every name must be
+    carried by some test suite."""
 
     reference_env: str | None = None
     name: str | None = None
+    result_sources: list[str] | None = Field(default=None, max_length=MAX_RESULT_SOURCES)
 
     _validate_env = field_validator("reference_env")(_check_reference_env)
+
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, value: str | None) -> str | None:
+        return None if value is None else _check_new_test_object_name(value)
 
 
 class TlMoveRequest(BaseModel):
@@ -1084,6 +1119,17 @@ class TlFeatureImportCreate(TlFeatureCreate, TlImportFileSource):
 
 class TlPathCheck(BaseModel):
     exists_on_base: bool
+    # the path is not under the scope's root folder: the hub would not count the file as its own
+    outside_scope: bool = False
+
+
+class TlScopeFolders(BaseModel):
+    """Subfolders of a scope's root folder holding feature files, relative to it (`""` = the
+    root). `available` is false when the repository could not be read."""
+
+    root: str | None = None
+    folders: list[str] = []
+    available: bool = True
 
 
 class TlImportGitResult(BaseModel):
@@ -1389,6 +1435,8 @@ class TlInitiativeSummary(BaseModel):
 
 class TlTraceDetail(TlTraceCard):
     reference_env: str | None = None
+    # the test suite names whose results count (see `TlTestObject.result_sources`)
+    result_sources: list[str] = []
     initiative_summaries: list[TlInitiativeSummary] = []
     contributing_scopes: list[TlContributingScope] = []
     environments_available: list[str] = []

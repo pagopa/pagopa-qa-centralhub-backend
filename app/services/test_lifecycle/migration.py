@@ -100,6 +100,24 @@ class _File:
     feature_tags: list[str] = field(default_factory=list)
 
 
+# a scope root never goes above `src/<test type>/<suite>`: files of two suites stay apart
+_MIN_ROOT_DEPTH = 3
+
+
+def scope_root(current: str | None, folder: str) -> str:
+    """The folder a scope needs to hold a file in `folder` too: the common parent of the two,
+    so a suite whose feature files sit in several subfolders gets one root. A common parent
+    above `src/<test type>/<suite>` (two different suites) leaves `current` as it is."""
+    folder = folder.strip().strip("/")
+    current = (current or "").strip().strip("/")
+    if not current:
+        return folder
+    common = posixpath.commonpath([current, folder]) if folder else current
+    if len([p for p in common.split("/") if p]) < _MIN_ROOT_DEPTH:
+        return current
+    return common
+
+
 def code_parts(code: str | None) -> tuple[str, int] | None:
     m = _CODE.search(code or "")
     return (m.group(2), int(m.group(1))) if m else None
@@ -889,8 +907,8 @@ async def _create_feature(
         )
         db.add(scope)
         await db.flush()
-    elif not scope.repo_folder and prop.get("repo_folder"):
-        scope.repo_folder = prop["repo_folder"]
+    elif prop.get("repo_folder"):
+        scope.repo_folder = scope_root(scope.repo_folder, prop["repo_folder"])
     scope.next_feature_number = max(scope.next_feature_number, number + 1)
 
     parsed = parse_feature_file(w.file_text, allowed_extra=()) if w.file_text else None

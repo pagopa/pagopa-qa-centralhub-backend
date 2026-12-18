@@ -19,7 +19,6 @@ from app.models.test_lifecycle import (
     TlStepPhrase,
 )
 from app.schemas.test_lifecycle import (
-    check_epic_key,
     TlAdoptOut,
     TlAdoptRequest,
     TlBranchPull,
@@ -67,6 +66,7 @@ from app.schemas.test_lifecycle import (
     TlScenarioOut,
     TlScenarioUpdate,
     TlScopeCreate,
+    TlScopeFolders,
     TlScopeOrder,
     TlScopeOut,
     TlScopeUpdate,
@@ -75,6 +75,7 @@ from app.schemas.test_lifecycle import (
     TlTagCleanupApply,
     TlTransitionRequest,
     TlVersionOut,
+    check_epic_key,
 )
 from app.services.test_lifecycle import adopt as adopt_svc
 from app.services.test_lifecycle import branch_sync as branch_sync_svc
@@ -705,17 +706,38 @@ async def feature_path_check(
         ) from exc
     except Exception as exc:
         raise _translate(exc) from exc
+    scope = await db.get(TlScope, detail.scope_id)
+    outside = not repo_path_svc.inside_root(clean, scope.repo_folder if scope else None)
     source = detail.import_source or {}
     if clean == detail.git_path or (
         source.get("branch") == settings.tl_base_branch and source.get("path") == clean
     ):
-        return TlPathCheck(exists_on_base=False)  # that file is this feature's own
+        # that file is this feature's own
+        return TlPathCheck(exists_on_base=False, outside_scope=outside)
     try:
         client = git_client_mod.get_git_client()
         found = await client.get_file(clean, settings.tl_base_branch)
     except (git_client_mod.TlGitNotConfigured, git_client_mod.TlGitError):
-        return TlPathCheck(exists_on_base=False)
-    return TlPathCheck(exists_on_base=found is not None)
+        return TlPathCheck(exists_on_base=False, outside_scope=outside)
+    return TlPathCheck(exists_on_base=found is not None, outside_scope=outside)
+
+
+@router.get("/scopes/{scope_id}/folders", response_model=TlScopeFolders)
+async def scope_folders(scope_id: uuid.UUID, db: DbDep) -> TlScopeFolders:
+    """Subfolders of the scope's root folder that hold feature files, on the base branch."""
+    scope = await db.get(TlScope, scope_id)
+    if scope is None:
+        raise HTTPException(status_code=404, detail="Ambito non trovato")
+    root = (scope.repo_folder or "").strip().strip("/") or None
+    await db.rollback()  # no transaction open during the network
+    if root is None:
+        return TlScopeFolders(root=None, folders=[])
+    try:
+        client = git_client_mod.get_git_client()
+        tree = await client.list_tree(settings.tl_base_branch)
+    except (git_client_mod.TlGitNotConfigured, git_client_mod.TlGitError):
+        return TlScopeFolders(root=root, folders=[], available=False)
+    return TlScopeFolders(root=root, folders=repo_path_svc.subfolders(tree, root))
 
 
 @router.get("/category-tags", response_model=list[str])
