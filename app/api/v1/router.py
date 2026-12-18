@@ -9,6 +9,7 @@ from app.api.v1 import (
     docs,
     dq,
     ea,
+    ea_apim,
     features,
     flaky,
     gpd_position,
@@ -49,6 +50,7 @@ router.include_router(psp_fee.router, prefix="/psp-fees", tags=["psp-fees"])
 router.include_router(gpd_position.router, prefix="/gpd-position", tags=["gpd-position"])
 router.include_router(pagopa_numbers.router, prefix="/pagopa-in-numeri", tags=["pagopa-in-numeri"])
 router.include_router(sanp_health.router, prefix="/sanp-health", tags=["sanp-health"])
+router.include_router(ea_apim.router, prefix="/ea/apim", tags=["ea-map"])
 router.include_router(ea.router, prefix="/ea", tags=["ea-map"])
 router.include_router(coverage.router, prefix="/coverage", tags=["coverage"])
 router.include_router(jira.router, prefix="/jira", tags=["jira"])
