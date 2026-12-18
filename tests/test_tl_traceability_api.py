@@ -298,12 +298,13 @@ async def test_the_cards_load_the_scenario_tag_map_once_not_once_per_test_object
         await drop_test_object(second)
 
 
-async def test_a_test_object_without_scopes_or_requirements_has_no_card(client, initiative):
+async def test_a_test_object_without_scopes_or_requirements_keeps_its_card(client, initiative):
     cards = (await client.get(f"{BASE}/traceability")).json()
     assert any(c["test_object_id"] == initiative["test_object"]["id"] for c in cards)
     cleared = await client.patch(
         f"{BASE}/scopes/{initiative['scope']['id']}", json={"test_object": None}
     )
     assert cleared.status_code == 200
+    # an empty object is shown: it may have just been created, its scopes still to link
     cards = (await client.get(f"{BASE}/traceability")).json()
-    assert all(c["test_object_id"] != initiative["test_object"]["id"] for c in cards)
+    assert any(c["test_object_id"] == initiative["test_object"]["id"] for c in cards)

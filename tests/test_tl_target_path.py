@@ -10,6 +10,7 @@ from sqlalchemy import update
 
 from app.config import settings
 from app.models.test_lifecycle import TlFeature, TlFeatureRevision, TlScope
+from app.services.test_lifecycle import repo_path
 from app.services.test_lifecycle.git_publish import revision_file_path
 from tests._db import TestSession
 from tests.test_tl_features import (  # noqa: F401  (fixture riusate)
@@ -106,11 +107,12 @@ async def test_path_check_reports_existing_file(client, scope, actor, monkeypatc
     resp = await client.get(
         f"{BASE}/features/{feat['id']}/path-check", params={"path": "src/x/exists.feature"}
     )
-    assert resp.status_code == 200 and resp.json() == {"exists_on_base": True}
+    assert resp.status_code == 200
+    assert resp.json() == {"exists_on_base": True, "outside_scope": True}
     resp = await client.get(
         f"{BASE}/features/{feat['id']}/path-check", params={"path": "src/x/missing.feature"}
     )
-    assert resp.json() == {"exists_on_base": False}
+    assert resp.json() == {"exists_on_base": False, "outside_scope": True}
 
 
 async def test_path_check_without_git_is_false(client, scope, actor):
@@ -118,7 +120,8 @@ async def test_path_check_without_git_is_false(client, scope, actor):
     resp = await client.get(
         f"{BASE}/features/{feat['id']}/path-check", params={"path": "src/x/a.feature"}
     )
-    assert resp.status_code == 200 and resp.json() == {"exists_on_base": False}
+    assert resp.status_code == 200
+    assert resp.json() == {"exists_on_base": False, "outside_scope": True}
 
 
 async def test_an_imported_path_left_for_another_is_free(client, scope, actor):
@@ -150,4 +153,49 @@ async def test_path_check_ignores_the_features_own_file(client, scope, actor, mo
     resp = await client.get(
         f"{BASE}/features/{feat['id']}/path-check", params={"path": "src/x/own.feature"}
     )
-    assert resp.json() == {"exists_on_base": False}
+    assert resp.json()["exists_on_base"] is False
+
+
+async def test_path_check_tells_a_path_outside_the_scope_root(client, scope, actor):
+    """The scope fixture's root is `features/ambito`: subfolders are inside, siblings are not."""
+    feat = await _new_feature(client, scope, actor)
+    url = f"{BASE}/features/{feat['id']}/path-check"
+    deep = await client.get(url, params={"path": "features/ambito/sub/a/x.feature"})
+    assert deep.json()["outside_scope"] is False
+    sibling = await client.get(url, params={"path": "features/ambito2/x.feature"})
+    assert sibling.json()["outside_scope"] is True
+
+
+def test_subfolders_of_a_root():
+    tree = [
+        "src/wisp/features/a/x.feature",
+        "src/wisp/features/a/b/y.feature",
+        "src/wisp/features/top.feature",
+        "src/wisp/features/c/readme.md",
+        "src/wisp/featuresX/z.feature",
+        "src/other/w.feature",
+    ]
+    assert repo_path.subfolders(tree, "src/wisp/features/") == ["", "a", "a/b"]
+    assert repo_path.subfolders(tree, None) == []
+    assert repo_path.inside_root("src/wisp/features/a/x.feature", "src/wisp/features")
+    assert not repo_path.inside_root("src/wisp/featuresX/z.feature", "src/wisp/features")
+    assert repo_path.inside_root("anything.feature", "")
+
+
+async def test_scope_folders_endpoint(client, scope, monkeypatch):
+    fake = install_fake_git(monkeypatch, FakeGitClient())
+    fake.seed_file("features/ambito/nodoInviaRPT/a.feature", "Funzionalità: a\n")
+    fake.seed_file("features/ambito/nodoInviaCarrelloRPT/b.feature", "Funzionalità: b\n")
+    fake.seed_file("features/altro/c.feature", "Funzionalità: c\n")
+    resp = await client.get(f"{BASE}/scopes/{scope['id']}/folders")
+    assert resp.status_code == 200
+    assert resp.json() == {
+        "root": "features/ambito",
+        "folders": ["", "nodoInviaCarrelloRPT", "nodoInviaRPT"],
+        "available": True,
+    }
+    fake.fail_once("list_tree")
+    down = (await client.get(f"{BASE}/scopes/{scope['id']}/folders")).json()
+    assert down["available"] is False and down["folders"] == []
+    missing = await client.get(f"{BASE}/scopes/{uuid.uuid4()}/folders")
+    assert missing.status_code == 404

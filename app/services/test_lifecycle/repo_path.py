@@ -59,3 +59,25 @@ async def path_in_use(
     if exclude_feature_id is not None:
         stmt = stmt.where(TlFeature.id != exclude_feature_id)
     return (await db.execute(stmt.limit(1))).scalar_one_or_none()
+
+
+def inside_root(path: str, root: str | None) -> bool:
+    """`path` is under the scope root folder (any depth). True when the scope has no root."""
+    prefix = (root or "").strip().strip("/")
+    return not prefix or path.startswith(prefix + "/")
+
+
+def subfolders(tree: list[str], root: str | None) -> list[str]:
+    """Folders under `root` (relative to it, any depth) that hold at least one `.feature` file,
+    from the blob paths of a repository tree. `""` stands for the root itself."""
+    prefix = (root or "").strip().strip("/")
+    if not prefix:
+        return []
+    found: set[str] = set()
+    for path in tree:
+        if not path.endswith(".feature") or not path.startswith(prefix + "/"):
+            continue
+        parts = path[len(prefix) + 1 :].split("/")[:-1]
+        for depth in range(len(parts) + 1):
+            found.add("/".join(parts[:depth]))
+    return sorted(found, key=str.lower)

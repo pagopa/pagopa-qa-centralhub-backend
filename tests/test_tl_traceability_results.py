@@ -17,7 +17,7 @@ from tests.test_tl_features import (  # noqa: F401
     scope,
 )
 from tests.test_tl_traceability_coverage import _publish, _tag
-from tests.tl_nrt_fixtures import nrt  # noqa: F401
+from tests.tl_nrt_fixtures import NrtData, nrt  # noqa: F401
 from tests.tl_test_object_fixtures import drop_test_object, link_test_object
 
 
@@ -242,6 +242,33 @@ async def test_a_test_object_without_runs_has_no_results(client, initiative, act
     results = await _results(initiative)
     assert results.envs == [] and results.by_env == {}
     assert results.by_code[req["code"].lower()].state == "grey"
+
+
+async def test_results_come_from_every_result_suite(client, initiative, actor, nrt):
+    """FDR3 and FDR3 - e2e: two suites, two names in the results, one traceability object."""
+    req = await _requirement(client, initiative)
+    integration = await _scenario(client, initiative, actor, req["code"])
+    e2e_scenario = await _scenario(client, initiative, actor, req["code"])
+    e2e = NrtData()
+    try:
+        await nrt.run("UAT", [(integration, "PASSED")], test_type="INTEGRATION")
+        await e2e.run("UAT", [(e2e_scenario, "FAILED")], test_type="E2E")
+        url = f"{BASE}/test-objects/{initiative['test_object']['id']}"
+        # only its own suite so far: the e2e scenario has no result
+        res = (await _results(initiative)).by_code[req["code"].lower()]
+        assert (res.passed, res.with_result, res.total) == (1, 1, 2)
+        linked = await client.patch(
+            url, json={"result_sources": [nrt.test_object, e2e.test_object]}
+        )
+        assert linked.status_code == 200, linked.text
+        res = (await _results(initiative)).by_code[req["code"].lower()]
+        assert (res.passed, res.with_result, res.total) == (1, 2, 2)
+        assert res.state == "amber"  # the e2e failure now counts
+        # no result suite: no results at all, whatever the object is called
+        await client.patch(url, json={"result_sources": []})
+        assert (await _results(initiative)).envs == []
+    finally:
+        await e2e.cleanup()
 
 
 def test_resolve_env_rules():
