@@ -8,8 +8,13 @@ import uuid
 import pytest
 from app.services.test_lifecycle import traceability as trace
 from tests._db import TestSession
+from sqlalchemy import delete
+
+from app.models.audit_log import AuditLog
+from app.models.test_lifecycle import TlScope
 from tests.test_tl_features import (  # noqa: F401
     BASE,
+    _feature_ids,
     _new_feature,
     _new_scenario,
     _use_test_db,
@@ -24,10 +29,39 @@ from tests.tl_test_object_fixtures import drop_test_object, link_test_object
 @pytest.fixture
 async def initiative(client, scope, nrt):
     """A scope linked to the test object the NRT fixture writes its runs for."""
+    # the scope's root folder names the suite the NRT fixture writes its runs for
     test_object = await link_test_object(client, scope, name=nrt.test_object)
     prefix = "R" + uuid.uuid4().hex[:6].upper() + "-1"
     yield {"scope": scope, "test_object": test_object, "prefix": prefix}
     await drop_test_object(test_object)
+
+
+@pytest.fixture
+async def scope_factory(client):
+    """Creates extra scopes with a root folder; removes them with their features' audit."""
+    made: list[str] = []
+
+    async def make(repo_folder: str) -> dict:
+        resp = await client.post(
+            f"{BASE}/scopes",
+            json={"area": "Core", "code": "T" + uuid.uuid4().hex[:8], "name": "Altro",
+                  "repo_folder": repo_folder},
+        )
+        assert resp.status_code == 201, resp.text
+        made.append(resp.json()["id"])
+        return resp.json()
+
+    yield make
+    async with TestSession() as s:
+        for scope_id in made:
+            features = await _feature_ids(s, uuid.UUID(scope_id))
+            await s.execute(
+                delete(AuditLog).where(
+                    AuditLog.resource_type == "tl_feature", AuditLog.resource_id.in_(features)
+                )
+            )
+            await s.execute(delete(TlScope).where(TlScope.id == uuid.UUID(scope_id)))
+        await s.commit()
 
 
 async def _requirement(client, init, kind="brd", n=1):
@@ -244,29 +278,34 @@ async def test_a_test_object_without_runs_has_no_results(client, initiative, act
     assert results.by_code[req["code"].lower()].state == "grey"
 
 
-async def test_results_come_from_every_result_suite(client, initiative, actor, nrt):
-    """FDR3 and FDR3 - e2e: two suites, two names in the results, one traceability object."""
+async def test_results_come_from_the_suites_of_every_linked_scope(
+    client, initiative, actor, nrt, scope_factory
+):
+    """FDR3 and FDR3 - e2e: two scopes, two suites in the results, one traceability object."""
     req = await _requirement(client, initiative)
     integration = await _scenario(client, initiative, actor, req["code"])
-    e2e_scenario = await _scenario(client, initiative, actor, req["code"])
     e2e = NrtData()
     try:
+        e2e_scope = await scope_factory(f"src/e2e/{e2e.test_object}/features")
+        e2e_init = {**initiative, "scope": e2e_scope}
+        e2e_scenario = await _scenario(client, e2e_init, actor, req["code"])
         await nrt.run("UAT", [(integration, "PASSED")], test_type="INTEGRATION")
         await e2e.run("UAT", [(e2e_scenario, "FAILED")], test_type="E2E")
-        url = f"{BASE}/test-objects/{initiative['test_object']['id']}"
-        # only its own suite so far: the e2e scenario has no result
+        # the e2e scope is not linked yet: its scenario does not count
         res = (await _results(initiative)).by_code[req["code"].lower()]
-        assert (res.passed, res.with_result, res.total) == (1, 1, 2)
+        assert (res.passed, res.with_result, res.total) == (1, 1, 1)
         linked = await client.patch(
-            url, json={"result_sources": [nrt.test_object, e2e.test_object]}
+            f"{BASE}/scopes/{e2e_scope['id']}",
+            json={"test_object": initiative["test_object"]["name"]},
         )
         assert linked.status_code == 200, linked.text
         res = (await _results(initiative)).by_code[req["code"].lower()]
         assert (res.passed, res.with_result, res.total) == (1, 2, 2)
         assert res.state == "amber"  # the e2e failure now counts
-        # no result suite: no results at all, whatever the object is called
-        await client.patch(url, json={"result_sources": []})
-        assert (await _results(initiative)).envs == []
+        # without a root folder the scope has no suite: its results no longer count
+        await client.patch(f"{BASE}/scopes/{initiative['scope']['id']}", json={"repo_folder": None})
+        res = (await _results(initiative)).by_code[req["code"].lower()]
+        assert (res.passed, res.with_result, res.total) == (0, 1, 2)
     finally:
         await e2e.cleanup()
 

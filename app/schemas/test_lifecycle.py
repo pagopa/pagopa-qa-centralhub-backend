@@ -109,7 +109,6 @@ def _check_test_object(value: str | None) -> str | None:
 
 # a declared test object name: the spelling the test results will carry (e.g. `fdr3`, `POS e2e`)
 _TEST_OBJECT_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._-]{0,99}")
-MAX_RESULT_SOURCES = 20
 
 
 def _check_new_test_object_name(value: str) -> str:
@@ -201,14 +200,12 @@ class TlTestObjectOut(BaseModel):
     name: str
     scope_count: int = 0
     reference_env: str | None = None
-    # the test suite names whose results count for this object
-    result_sources: list[str] = []
-    # some test results carry this name (a row: one of its result sources)
+    # some test results carry this name
     has_runs: bool = False
 
 
 class TlTestObjectCreate(BaseModel):
-    """An empty traceability object, linked to scopes and suites afterwards."""
+    """An empty traceability object, linked to scopes afterwards."""
 
     name: str
 
@@ -217,12 +214,10 @@ class TlTestObjectCreate(BaseModel):
 
 class TlTestObjectPatch(BaseModel):
     """Only the fields sent are changed. A new `name` renames the object; if one with that name
-    already exists the two are merged. `result_sources` replaces the list: every name must be
-    carried by some test suite."""
+    already exists the two are merged."""
 
     reference_env: str | None = None
     name: str | None = None
-    result_sources: list[str] | None = Field(default=None, max_length=MAX_RESULT_SOURCES)
 
     _validate_env = field_validator("reference_env")(_check_reference_env)
 
@@ -1401,6 +1396,18 @@ class TlImportanceCount(BaseModel):
     covered_green: int = 0
 
 
+class TlContributingScope(BaseModel):
+    """A scope linked to a traceability object: its scenarios cover the requirements."""
+
+    id: uuid.UUID
+    code: str
+    name: str
+    # the test suite its results come from (from its root folder), None without one
+    result_suite: str | None = None
+    # some test results carry `result_suite`
+    has_results: bool = False
+
+
 class TlTraceCard(BaseModel):
     """One card per test object."""
 
@@ -1415,12 +1422,7 @@ class TlTraceCard(BaseModel):
     radar_count: int = 0
     unacknowledged_sync: bool = False
     env: str | None = None
-
-
-class TlContributingScope(BaseModel):
-    id: uuid.UUID
-    code: str
-    name: str
+    contributing_scopes: list[TlContributingScope] = []
 
 
 class TlInitiativeSummary(BaseModel):
@@ -1435,10 +1437,7 @@ class TlInitiativeSummary(BaseModel):
 
 class TlTraceDetail(TlTraceCard):
     reference_env: str | None = None
-    # the test suite names whose results count (see `TlTestObject.result_sources`)
-    result_sources: list[str] = []
     initiative_summaries: list[TlInitiativeSummary] = []
-    contributing_scopes: list[TlContributingScope] = []
     environments_available: list[str] = []
     documents: list[TlDocumentOut] = []
     last_sync: TlSyncOut | None = None

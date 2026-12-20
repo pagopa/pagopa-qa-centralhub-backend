@@ -28,7 +28,7 @@ from app.models.test_lifecycle import (
     TlTestObject,
 )
 from app.models.test_metrics import TestRun, TestSuite
-from app.services.test_lifecycle import nrt
+from app.services.test_lifecycle import nrt, result_suites
 from app.services.test_lifecycle.requirements import CODE_RE, _link_maps
 
 # Same precedence as the hub (`tags.py`): a file that carries two status tags is skipped/broken
@@ -223,9 +223,9 @@ async def latest_run_ids(
 ) -> dict[tuple[str, str, str], uuid.UUID]:
     """The latest run of each (test object name, test type, environment), across suite versions.
 
-    `test_object_names`: the `result_sources` of the traceability object, each with its own
-    latest runs. Only these runs feed the results: a scenario that is not in them has no result,
-    whatever it did in an older run.
+    `test_object_names`: the suites of the traceability object's scopes (`result_suites`), each
+    with its own latest runs. Only these runs feed the results: a scenario that is not in them has
+    no result, whatever it did in an older run.
     """
     names = sorted({n.lower() for n in test_object_names if n})
     if not names:
@@ -250,6 +250,13 @@ async def latest_run_ids(
     return {
         (name, test_type, nrt._value(env)): run_id for name, test_type, env, run_id in rows
     }
+
+
+async def suites_of_test_object(db: AsyncSession, test_object_id: uuid.UUID) -> list[str]:
+    """The suites the results come from: those of the scopes linked to the test object."""
+    stmt = select(TlScope.repo_folder).where(TlScope.test_object_id == test_object_id)
+    folders = (await db.execute(stmt)).scalars()
+    return sorted({s for s in await result_suites.suites_of(folders) if s})
 
 
 def _state(passed: int, total: int, with_result: int, failed: int, broken: int) -> str:
@@ -314,7 +321,7 @@ async def results_by_requirement(
                     seen.setdefault(ref.scenario_id, ref)
         pools[req.code.lower()] = list(seen.values())
 
-    latest_runs = await latest_run_ids(db, list(test_object.result_sources or []))
+    latest_runs = await latest_run_ids(db, await suites_of_test_object(db, test_object.id))
     envs = {run_env for (_, _, run_env) in latest_runs}
     scenario_ids = list({ref.scenario_id for pool in pools.values() for ref in pool})
     scenario_tags = await nrt._tag_map(db, scenario_ids)

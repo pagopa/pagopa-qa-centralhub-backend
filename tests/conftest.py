@@ -13,6 +13,17 @@ async def client() -> AsyncClient:
 
 
 @pytest.fixture(autouse=True)
+def _no_nrt_registry(monkeypatch):
+    """The suites of the Test Lifecycle scopes come from the folder convention: no test reads
+    the real NRT registry on GitHub (tests of the registry match call `suite_of` directly)."""
+    from unittest.mock import AsyncMock
+
+    from app.services.test_lifecycle import result_suites
+
+    monkeypatch.setattr(result_suites, "registry_paths", AsyncMock(return_value=None))
+
+
+@pytest.fixture(autouse=True)
 def _no_real_jira(monkeypatch):
     """Nessun test parla con il Jira reale (il .env locale può contenere credenziali vere):
     il client Jira del Test Lifecycle risulta non configurato, salvo test che installano
