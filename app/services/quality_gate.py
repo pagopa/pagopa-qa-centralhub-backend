@@ -150,6 +150,8 @@ async def get_suite_catalog() -> dict[str, list[str]] | None:
 
 NRT_REGISTRY_PATH = ".github/nrt-suites.json"
 _nrt_registry_cache: tuple[float, NrtLaunchOptionsOut] | None = None
+# suite id -> behave_path of the last successful registry read
+_nrt_suite_paths: dict[str, str] = {}
 
 
 async def get_nrt_launch_options() -> NrtLaunchOptionsOut:
@@ -167,6 +169,11 @@ async def get_nrt_launch_options() -> NrtLaunchOptionsOut:
     try:
         raw = await client.get_file_content(NRT_REGISTRY_PATH, ref=settings.tas_ref)
         entries = json.loads(raw)["suites"]
+        paths = {
+            str(e["id"]): str(e["behave_path"]).strip("/")
+            for e in entries
+            if isinstance(e.get("behave_path"), str) and e["behave_path"].strip("/")
+        }
         options = NrtLaunchOptionsOut(
             available=True,
             suites=[
@@ -182,8 +189,16 @@ async def get_nrt_launch_options() -> NrtLaunchOptionsOut:
         logger.warning("nrt suite registry unavailable, skipping suite validation")
         return NrtLaunchOptionsOut(available=False, suites=[])
 
+    global _nrt_suite_paths  # noqa: PLW0603
+    _nrt_suite_paths = paths
     _nrt_registry_cache = (now, options)
     return options
+
+
+async def get_nrt_suite_paths() -> dict[str, str] | None:
+    """`behave_path` of each suite of the NRT registry, by suite id; None when it cannot be read."""
+    options = await get_nrt_launch_options()
+    return dict(_nrt_suite_paths) if options.available else None
 
 
 def _allowed_suites() -> set[str]:

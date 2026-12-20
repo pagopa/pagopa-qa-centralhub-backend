@@ -20,12 +20,16 @@ BASE = "/api/v1/test-lifecycle"
 
 
 async def link_test_object(client, scope: dict, name: str | None = None) -> dict:
-    """Creates a test suite named `name` (making it a candidate) and links the scope to it."""
+    """Creates a test suite named `name` (making it a candidate) and links the scope to it; the
+    scope's root folder follows the repository convention, so the results of `name` count."""
     name = name or f"TO{uuid.uuid4().hex[:8]}"
     async with TestSession() as s:
         s.add(TestSuite(test_object=name, test_type="integration", test_object_version="1.0"))
         await s.commit()
-    resp = await client.patch(f"{BASE}/scopes/{scope['id']}", json={"test_object": name})
+    resp = await client.patch(
+        f"{BASE}/scopes/{scope['id']}",
+        json={"test_object": name, "repo_folder": f"src/integration/{name}/features"},
+    )
     assert resp.status_code == 200, resp.text
     return {"id": resp.json()["test_object_id"], "name": name}
 

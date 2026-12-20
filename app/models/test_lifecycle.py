@@ -142,7 +142,7 @@ def _updated_at() -> Mapped[datetime]:
 class TlTestObject(Base):
     """A traceability object (shown as "test object" in older screens). Requirements, documents
     and syncs belong to it; several scopes (e.g. integration and e2e of the same product) can be
-    linked to the same one; its results come from the suites in `result_sources`."""
+    linked to the same one; its results come from the suites of its scopes."""
 
     __tablename__ = "tl_test_objects"
     __table_args__ = (
@@ -158,11 +158,6 @@ class TlTestObject(Base):
     name: Mapped[str] = mapped_column(String(200), nullable=False)
     # environment shown by the traceability: None = highest of PROD, UAT, DEV with results
     reference_env: Mapped[str | None] = mapped_column(String(8))
-    # the test suite names, as the test results carry them (e.g. `fdr3` and `fdr3-e2e`), whose
-    # results count for this object's requirements; the object's own name is free
-    result_sources: Mapped[list[str]] = mapped_column(
-        JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb")
-    )
     created_at: Mapped[datetime] = _created_at()
     updated_at: Mapped[datetime] = _updated_at()
 

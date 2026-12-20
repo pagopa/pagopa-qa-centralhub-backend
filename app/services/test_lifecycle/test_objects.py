@@ -1,12 +1,11 @@
 """Traceability objects (`tl_test_objects`): what requirements, documents and scopes belong to.
 
-A traceability object has a free name (ODP, FDR3...). Its results come only from the test suites
-named in `result_sources`, as the test results carry them (`test_suites.test_object`, e.g. `fdr3`
-and `fdr3-e2e`): the name of the object does not have to match any suite.
+A traceability object has a free name (ODP, FDR3...). Its results come from the test suites of
+its linked scopes (see `result_suites`): the name of the object does not have to match any suite.
 
 A name is a *candidate* when it appears in the test suites, in the Status Page applications, or
 already has a row here. Picking a candidate that has no row yet (a scope linked to it through the
-old API) creates the row, with that name as result source when some suite carries it.
+old API) creates the row.
 """
 
 from __future__ import annotations
@@ -74,8 +73,7 @@ def _row_out(
         name=row.name,
         scope_count=counts.get(row.id, 0),
         reference_env=row.reference_env,
-        result_sources=list(row.result_sources or []),
-        has_runs=any(n.lower() in run_names for n in row.result_sources or []),
+        has_runs=row.name.lower() in run_names,
     )
 
 
@@ -126,7 +124,7 @@ async def ensure(db: AsyncSession, name: str) -> TlTestObject:
     candidate = candidates.get(name.strip().lower())
     if candidate is None:
         raise TestObjectUnknownError(name)
-    row = TlTestObject(name=candidate.name, result_sources=await _own_runs(db, candidate.name))
+    row = TlTestObject(name=candidate.name)
     db.add(row)
     try:
         await db.flush()
@@ -145,25 +143,11 @@ async def _out(db: AsyncSession, row: TlTestObject) -> TlTestObjectOut:
     return _row_out(row, await _scope_counts(db), run_names)
 
 
-async def result_suite_names(db: AsyncSession) -> list[str]:
-    """Distinct test suite names, in the results' spelling, sorted case-insensitively."""
-    spelled = {n.strip().lower(): n.strip() for n in await _suite_names(db) if n and n.strip()}
-    return sorted(spelled.values(), key=str.lower)
-
-
-async def _own_runs(db: AsyncSession, name: str) -> list[str]:
-    """`[name]` in the results' spelling when some suite carries it, else `[]`."""
-    spelled = {n.strip().lower(): n.strip() for n in await _suite_names(db) if n and n.strip()}
-    found = spelled.get(name.strip().lower())
-    return [found] if found else []
-
-
 async def declare(db: AsyncSession, name: str) -> TlTestObjectOut:
-    """Creates an empty traceability object (the name is validated by the schema). When some
-    suite already carries that name, its results count from the start."""
+    """Creates an empty traceability object (the name is validated by the schema)."""
     if await get_by_name(db, name) is not None:
         raise TestObjectExistsError(name)
-    row = TlTestObject(name=name, result_sources=await _own_runs(db, name))
+    row = TlTestObject(name=name)
     db.add(row)
     try:
         await db.commit()
@@ -173,28 +157,11 @@ async def declare(db: AsyncSession, name: str) -> TlTestObjectOut:
     return await _out(db, row)
 
 
-async def _result_sources(db: AsyncSession, names: list[str], *, strict: bool = True) -> list[str]:
-    """The suite names given, in the results' spelling and without duplicates. A name no suite
-    carries raises `TestObjectUnknownError`, or is dropped when not `strict`."""
-    spelled = {n.strip().lower(): n.strip() for n in await _suite_names(db) if n and n.strip()}
-    out: list[str] = []
-    for name in names:
-        found = spelled.get(name.strip().lower())
-        if found is None:
-            if strict:
-                raise TestObjectUnknownError(name)
-            continue
-        if found not in out:
-            out.append(found)
-    return out
-
-
 async def update(
     db: AsyncSession, test_object_id: uuid.UUID, fields: dict[str, Any]
 ) -> TlTestObjectOut:
     """Applies the fields sent. A new `name` renames the object, or merges it into the existing
-    one with that name: scopes, requirements, documents, syncs and result sources move over.
-    `result_sources` replaces the list: every name must be carried by some suite."""
+    one with that name: scopes, requirements, documents and syncs move over."""
     row = await db.get(TlTestObject, test_object_id)
     if row is None:
         raise TestObjectNotFoundError(str(test_object_id))
@@ -210,16 +177,12 @@ async def update(
                 await db.execute(
                     sql_update(model).where(column == row.id).values(test_object_id=existing.id)
                 )
-            merged = [*(existing.result_sources or []), *(row.result_sources or [])]
             await db.delete(row)
             row = existing
-            row.result_sources = await _result_sources(db, merged, strict=False)
         else:
             row.name = fields["name"]
     if "reference_env" in fields:
         row.reference_env = fields["reference_env"]
-    if fields.get("result_sources") is not None:
-        row.result_sources = await _result_sources(db, list(fields["result_sources"]))
     await db.commit()
     return await _out(db, row)
 

@@ -11,6 +11,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.test_lifecycle import TlRequirementSync, TlScope, TlTestObject
+from app.models.test_metrics import TestSuite
 from app.schemas.test_lifecycle import (
     TlContributingScope,
     TlImportanceCount,
@@ -25,6 +26,7 @@ from app.schemas.test_lifecycle import (
 )
 from app.services.test_lifecycle import requirement_sync as sync_svc
 from app.services.test_lifecycle import requirements as req_svc
+from app.services.test_lifecycle import result_suites
 from app.services.test_lifecycle import traceability as trace
 from app.services.test_lifecycle.requirements import CODE_RE
 
@@ -153,25 +155,50 @@ async def build_detail(
         )
     ).first()
     card = _card(test_object, rows, results.env, len(radar), open_syncs is not None)
-    contributors = (
-        await db.execute(
-            select(TlScope).where(TlScope.test_object_id == test_object_id).order_by(TlScope.code)
-        )
-    ).scalars()
+    card.contributing_scopes = await _contributing_scopes(db, test_object_id)
     return TlTraceDetail(
         **card.model_dump(),
         reference_env=test_object.reference_env,
-        result_sources=list(test_object.result_sources or []),
         initiative_summaries=_initiative_summaries(rows),
-        contributing_scopes=[
-            TlContributingScope(id=c.id, code=c.code, name=c.name) for c in contributors
-        ],
         environments_available=results.envs,
         documents=documents,
         last_sync=syncs[0] if syncs else None,
         requirements=rows,
         radar=radar,
     )
+
+
+async def _contributing_scopes(
+    db: AsyncSession, test_object_id: uuid.UUID
+) -> list[TlContributingScope]:
+    """The linked scopes, each with the suite its results come from and whether it has any."""
+    stmt = select(TlScope).where(TlScope.test_object_id == test_object_id).order_by(TlScope.code)
+    scopes = list((await db.execute(stmt)).scalars())
+    suites = await result_suites.suites_of(s.repo_folder for s in scopes)
+    wanted = {s.lower() for s in suites if s}
+    with_runs = (
+        set(
+            (
+                await db.execute(
+                    select(func.lower(TestSuite.test_object))
+                    .where(func.lower(TestSuite.test_object).in_(wanted))
+                    .distinct()
+                )
+            ).scalars()
+        )
+        if wanted
+        else set()
+    )
+    return [
+        TlContributingScope(
+            id=s.id,
+            code=s.code,
+            name=s.name,
+            result_suite=suite,
+            has_results=bool(suite) and suite.lower() in with_runs,
+        )
+        for s, suite in zip(scopes, suites, strict=True)
+    ]
 
 
 def _aggregate(
