@@ -5,6 +5,10 @@ Per domain (e.g. ``biz_event``) a job writes two blobs:
 * queries (optional): ``{"queries": [{"query-data-id": "...", "sql": "..."}]}``
 * data:    ``{"queries": [{"query-data-id": "...", "valori": [{...}, ...]}]}``
 
+Some domains (``PBTN_YEARLY_DOMAINS``, e.g. ``fatturazione``) are written once per year in their
+own folder (``Fatturazione_2026/fatturazione_results_2026.json``): the snapshot carries the latest
+year found, and :func:`get_domain_year` serves any earlier one.
+
 They are joined on ``query-data-id``, the key the frontend uses to place each value. The merged
 snapshot is cached for ``pbtn_cache_ttl_s``; when a domain cannot be read, its last good copy is
 served and marked stale. The SAS token is only ever placed in the request URL: errors and logs
@@ -42,6 +46,10 @@ class PbtnNotConfiguredError(RuntimeError):
     """The SAS token or the domain list is missing."""
 
 
+class PbtnUnknownYearError(LookupError):
+    """The domain is not read per year, or the year is outside the configured range."""
+
+
 class PbtnSourceError(RuntimeError):
     """A blob could not be read or parsed. The message never contains the URL."""
 
@@ -68,6 +76,8 @@ class DomainStatus:
     error: str | None = None
     # The data file is not in the container yet (HTTP 404): expected while the job is rolled out.
     missing: bool = False
+    # Year of the file read, for the domains written once per year.
+    year: int | None = None
 
 
 @dataclass
@@ -75,17 +85,21 @@ class Snapshot:
     fetched_at: datetime
     domains: list[DomainStatus]
     datasets: dict[str, Dataset] = field(default_factory=dict)
+    # Years with a data file, newest first, for the domains written once per year.
+    years: dict[str, list[int]] = field(default_factory=dict)
 
 
 @dataclass
 class _DomainResult:
     status: DomainStatus
     datasets: dict[str, Dataset]
+    years: list[int] = field(default_factory=list)
 
 
 _cache: Snapshot | None = None
 _cache_expires_at: float = 0.0
 _domain_cache: dict[str, _DomainResult] = {}
+_year_cache: dict[tuple[str, int], tuple[float, Snapshot]] = {}
 _lock = asyncio.Lock()
 
 
@@ -94,6 +108,20 @@ def reset_cache() -> None:
     _cache = None
     _cache_expires_at = 0.0
     _domain_cache.clear()
+    _year_cache.clear()
+
+
+def _current_year() -> int:
+    return datetime.now(UTC).year
+
+
+def _yearly_blobs(domain: str, year: int) -> tuple[str, str]:
+    """(queries blob, data blob) of a domain written once per year."""
+    names = {"Domain": domain[:1].upper() + domain[1:], "domain": domain, "year": year}
+    return (
+        settings.pbtn_yearly_queries_blob_pattern.format(**names),
+        settings.pbtn_yearly_data_blob_pattern.format(**names),
+    )
 
 
 def _blob_path(blob_name: str) -> str:
@@ -142,7 +170,13 @@ def _log_config(domains: list[str]) -> None:
             sas_set=bool(settings.pbtn_blob_sas_token),
             **_sas_summary(),
         )
-    logger.info("pbtn_domains", domains=domains, cache_ttl_s=settings.pbtn_cache_ttl_s)
+    logger.info(
+        "pbtn_domains",
+        domains=domains,
+        yearly_domains=settings.pbtn_yearly_domain_list,
+        yearly_data_blob_pattern=settings.pbtn_yearly_data_blob_pattern,
+        cache_ttl_s=settings.pbtn_cache_ttl_s,
+    )
 
 
 def _read_local(blob_name: str) -> tuple[Any, datetime | None]:
@@ -199,6 +233,37 @@ async def _fetch_blob(client: httpx.AsyncClient, blob_name: str) -> tuple[Any, d
     return payload, last_modified
 
 
+async def _blob_exists(client: httpx.AsyncClient, blob_name: str) -> bool:
+    """HEAD of the blob: tells which years have a file without downloading it."""
+    if settings.pbtn_local_dir:
+        return (Path(settings.pbtn_local_dir) / blob_name).is_file()
+    path = _blob_path(blob_name)
+    try:
+        response = await client.head(_blob_url(blob_name))
+    except httpx.HTTPError as exc:
+        logger.warning("pbtn_blob_request_failed", blob=path, error=type(exc).__name__)
+        raise PbtnSourceError(f"{path}: {type(exc).__name__}") from None
+    if response.status_code == 404:
+        return False
+    if response.status_code != 200:
+        error_code = response.headers.get("x-ms-error-code")
+        logger.warning(
+            "pbtn_blob_head", blob=path, status=response.status_code, error_code=error_code
+        )
+        detail = f" {error_code}" if error_code else ""
+        raise PbtnSourceError(f"{path}: HTTP {response.status_code}{detail}", response.status_code)
+    return True
+
+
+async def _available_years(client: httpx.AsyncClient, domain: str) -> list[int]:
+    """Years from the current one back to PBTN_YEARLY_FIRST_YEAR that have a data file."""
+    years = list(range(_current_year(), settings.pbtn_yearly_first_year - 1, -1))
+    found = await asyncio.gather(
+        *(_blob_exists(client, _yearly_blobs(domain, y)[1]) for y in years)
+    )
+    return [year for year, exists in zip(years, found, strict=True) if exists]
+
+
 def _entries(payload: Any, blob_name: str) -> list[dict[str, Any]]:
     if not isinstance(payload, dict) or not isinstance(payload.get("queries"), list):
         raise PbtnSourceError(f"{blob_name}: missing 'queries' list")
@@ -253,15 +318,42 @@ async def _fetch_queries(client: httpx.AsyncClient, blob_name: str) -> Any:
     return payload
 
 
-async def _load_domain(client: httpx.AsyncClient, domain: str) -> _DomainResult:
-    queries_blob = settings.pbtn_queries_blob_pattern.format(domain=domain)
-    data_blob = settings.pbtn_data_blob_pattern.format(domain=domain)
+async def _fetch_yearly_queries(client: httpx.AsyncClient, domain: str, year: int) -> Any:
+    """The year folder first, then the prefix root (where the job used to write it)."""
+    payload = await _fetch_queries(client, _yearly_blobs(domain, year)[0])
+    if isinstance(payload, dict) and payload.get("queries"):
+        return payload
+    return await _fetch_queries(client, settings.pbtn_queries_blob_pattern.format(domain=domain))
+
+
+async def _load_domain(
+    client: httpx.AsyncClient, domain: str, year: int | None = None
+) -> _DomainResult:
+    if domain not in settings.pbtn_yearly_domain_list:
+        queries_blob = settings.pbtn_queries_blob_pattern.format(domain=domain)
+        data_blob = settings.pbtn_data_blob_pattern.format(domain=domain)
+        queries_payload, (data_payload, data_updated_at) = await asyncio.gather(
+            _fetch_queries(client, queries_blob), _fetch_blob(client, data_blob)
+        )
+        datasets = merge_domain(domain, queries_payload, data_payload, queries_blob, data_blob)
+        status = DomainStatus(domain=domain, ok=True, stale=False, data_updated_at=data_updated_at)
+        return _DomainResult(status=status, datasets=datasets)
+
+    years = await _available_years(client, domain)
+    if year is None:
+        if not years:
+            missing_blob = _blob_path(_yearly_blobs(domain, _current_year())[1])
+            raise PbtnSourceError(f"{missing_blob}: HTTP 404", 404)
+        year = years[0]
+    queries_blob, data_blob = _yearly_blobs(domain, year)
     queries_payload, (data_payload, data_updated_at) = await asyncio.gather(
-        _fetch_queries(client, queries_blob), _fetch_blob(client, data_blob)
+        _fetch_yearly_queries(client, domain, year), _fetch_blob(client, data_blob)
     )
     datasets = merge_domain(domain, queries_payload, data_payload, queries_blob, data_blob)
-    status = DomainStatus(domain=domain, ok=True, stale=False, data_updated_at=data_updated_at)
-    return _DomainResult(status=status, datasets=datasets)
+    status = DomainStatus(
+        domain=domain, ok=True, stale=False, data_updated_at=data_updated_at, year=year
+    )
+    return _DomainResult(status=status, datasets=datasets, years=years)
 
 
 async def _build_snapshot() -> Snapshot:
@@ -282,6 +374,7 @@ async def _build_snapshot() -> Snapshot:
 
     statuses: list[DomainStatus] = []
     datasets: dict[str, Dataset] = {}
+    years: dict[str, list[int]] = {}
     for domain, result in zip(domains, results, strict=True):
         if isinstance(result, _DomainResult):
             _domain_cache[domain] = result
@@ -310,10 +403,14 @@ async def _build_snapshot() -> Snapshot:
                     stale=True,
                     data_updated_at=previous.status.data_updated_at,
                     error=error,
+                    year=previous.status.year,
                 ),
                 datasets=previous.datasets,
+                years=previous.years,
             )
         statuses.append(current.status)
+        if current.status.year is not None:
+            years[domain] = current.years
         for qid, dataset in current.datasets.items():
             if qid in datasets:
                 # Some ids are written by two domains (panoramica repeats biz_event totals): the
@@ -331,7 +428,7 @@ async def _build_snapshot() -> Snapshot:
         failed=[s.domain for s in statuses if not s.ok and not s.stale and not s.missing],
         datasets=len(datasets),
     )
-    return Snapshot(fetched_at=datetime.now(UTC), domains=statuses, datasets=datasets)
+    return Snapshot(fetched_at=datetime.now(UTC), domains=statuses, datasets=datasets, years=years)
 
 
 async def get_snapshot(force: bool = False) -> Snapshot:
@@ -342,6 +439,8 @@ async def get_snapshot(force: bool = False) -> Snapshot:
     async with _lock:
         if not force and _cache is not None and time.monotonic() < _cache_expires_at:
             return _cache
+        if force:
+            _year_cache.clear()
         snapshot = await _build_snapshot()
         all_failed = not any(status.ok for status in snapshot.domains)
         _cache = snapshot
@@ -349,3 +448,46 @@ async def get_snapshot(force: bool = False) -> Snapshot:
         ttl = min(settings.pbtn_cache_ttl_s, 60.0) if all_failed else settings.pbtn_cache_ttl_s
         _cache_expires_at = time.monotonic() + ttl
         return snapshot
+
+
+async def get_domain_year(domain: str, year: int) -> Snapshot:
+    """One year of a domain written once per year, with the same shape as the full snapshot."""
+    if not (settings.pbtn_blob_sas_token or settings.pbtn_local_dir):
+        raise PbtnNotConfiguredError("pagoPA in numeri: PBTN_BLOB_SAS_TOKEN unset")
+    if domain not in settings.pbtn_yearly_domain_list:
+        raise PbtnUnknownYearError(f"{domain} is not read per year")
+    if not settings.pbtn_yearly_first_year <= year <= _current_year():
+        raise PbtnUnknownYearError(f"{domain}: year {year} out of range")
+    key = (domain, year)
+    cached = _year_cache.get(key)
+    if cached is not None and time.monotonic() < cached[0]:
+        return cached[1]
+
+    async with httpx.AsyncClient(
+        timeout=settings.pbtn_http_timeout_s, transport=_transport
+    ) as client:
+        try:
+            result = await _load_domain(client, domain, year)
+        except PbtnSourceError as exc:
+            logger.warning("pbtn_domain_year_failed", domain=domain, year=year, error=str(exc))
+            status = DomainStatus(
+                domain,
+                ok=False,
+                stale=False,
+                data_updated_at=None,
+                error=str(exc),
+                missing=exc.status_code == 404,
+                year=year,
+            )
+            snapshot = Snapshot(fetched_at=datetime.now(UTC), domains=[status])
+            _year_cache[key] = (time.monotonic() + min(settings.pbtn_cache_ttl_s, 60.0), snapshot)
+            return snapshot
+
+    snapshot = Snapshot(
+        fetched_at=datetime.now(UTC),
+        domains=[result.status],
+        datasets=result.datasets,
+        years={domain: result.years},
+    )
+    _year_cache[key] = (time.monotonic() + settings.pbtn_cache_ttl_s, snapshot)
+    return snapshot
