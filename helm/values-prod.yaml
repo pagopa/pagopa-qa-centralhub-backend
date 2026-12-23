@@ -94,7 +94,7 @@ microservice-chart:
     PBTN_BLOB_ACCOUNT_URL: "https://pagopauitncoresftpsa.blob.core.windows.net"
     PBTN_BLOB_CONTAINER: "pagopa-by-the-numbers"
     PBTN_BLOB_PREFIX: "dp-pagopa-by-the-numbers/"
-    PBTN_DOMAINS: "biz_event,panoramica,fatturazione,gpd,gpd_top_10_enti,pan_top_10_enti,psp_kpi"
+    PBTN_DOMAINS: "panoramica,biz_event,fatturazione,gpd,gpd_top_10_enti,pan_top_10_enti,psp_kpi"
     PBTN_CACHE_TTL_S: "900"
     OTEL_EXPORTER_OTLP_ENDPOINT: ""
     OTEL_SERVICE_NAME: "qa-centralhub-backend"

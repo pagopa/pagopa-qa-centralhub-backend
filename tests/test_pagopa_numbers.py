@@ -281,3 +281,137 @@ async def test_logs_explain_failures_without_the_signature(monkeypatch: pytest.M
     assert fetch["request_id"] == "req-1"
     built = next(e for e in logs if e["event"] == "pbtn_snapshot_built")
     assert built["missing"] == ["biz_event"]
+
+
+# --- Domains written once per year (Fatturazione_2026/fatturazione_results_2026.json) ---
+
+FAT = {"queries": [{"query-data-id": "transazioni_fatturabili", "valori": [{"n": 2026}]}]}
+FAT_2025 = {"queries": [{"query-data-id": "transazioni_fatturabili", "valori": [{"n": 2025}]}]}
+FAT_QUERIES = {"queries": [{"query-data-id": "transazioni_fatturabili", "sql": "SELECT n"}]}
+
+
+def _serve_paths(
+    monkeypatch: pytest.MonkeyPatch, blobs: dict[str, object], calls: list[tuple[str, str]]
+) -> None:
+    """Serves blobs by their path inside the container, so year folders are distinguished."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        name = request.url.path.removeprefix("/pagopa-by-the-numbers/")
+        calls.append((request.method, name))
+        if name not in blobs:
+            return httpx.Response(404)
+        return httpx.Response(
+            200,
+            content=json.dumps(blobs[name]),
+            headers={"last-modified": "Tue, 22 Dec 2026 23:21:46 GMT"},
+        )
+
+    monkeypatch.setattr(svc, "_transport", httpx.MockTransport(handler))
+
+
+@pytest.fixture
+def _yearly(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(settings, "pbtn_domains", "fatturazione")
+    monkeypatch.setattr(settings, "pbtn_yearly_domains", "fatturazione")
+    monkeypatch.setattr(settings, "pbtn_yearly_first_year", 2025)
+    monkeypatch.setattr(svc, "_current_year", lambda: 2027)
+
+
+@pytest.mark.usefixtures("_yearly")
+async def test_yearly_domain_reads_the_latest_year_folder(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, str]] = []
+    _serve_paths(
+        monkeypatch,
+        {
+            # the old file at the root is no longer updated: it must not be read
+            "fatturazione_results.json": FAT_2025,
+            "Fatturazione_2026/fatturazione_results_2026.json": FAT,
+            "Fatturazione_2025/fatturazione_results_2025.json": FAT_2025,
+            "queries_fatturazione.json": FAT_QUERIES,
+        },
+        calls,
+    )
+    snapshot = await svc.get_snapshot()
+    status = snapshot.domains[0]
+    assert status.ok and status.year == 2026
+    assert snapshot.years == {"fatturazione": [2026, 2025]}
+    dataset = snapshot.datasets["transazioni_fatturabili"]
+    assert dataset.rows == [{"n": 2026}]
+    # no queries file in the year folder: the one at the root still gives the SQL
+    assert dataset.sql == "SELECT n"
+    assert ("GET", "fatturazione_results.json") not in calls
+    assert ("HEAD", "Fatturazione_2027/fatturazione_results_2027.json") in calls
+
+
+@pytest.mark.usefixtures("_yearly")
+async def test_yearly_domain_prefers_the_queries_file_of_the_year(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    year_queries = {"queries": [{"query-data-id": "transazioni_fatturabili", "sql": "SELECT 2026"}]}
+    calls: list[tuple[str, str]] = []
+    _serve_paths(
+        monkeypatch,
+        {
+            "Fatturazione_2026/fatturazione_results_2026.json": FAT,
+            "Fatturazione_2026/queries_fatturazione_2026.json": year_queries,
+            "queries_fatturazione.json": FAT_QUERIES,
+        },
+        calls,
+    )
+    snapshot = await svc.get_snapshot()
+    assert snapshot.datasets["transazioni_fatturabili"].sql == "SELECT 2026"
+
+
+@pytest.mark.usefixtures("_yearly")
+async def test_yearly_domain_without_any_year_is_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, str]] = []
+    _serve_paths(monkeypatch, {"fatturazione_results.json": FAT}, calls)
+    status = (await svc.get_snapshot()).domains[0]
+    assert status.ok is False and status.missing is True
+    assert status.error is not None and "Fatturazione_2027/" in status.error
+
+
+@pytest.mark.usefixtures("_yearly")
+async def test_api_serves_an_earlier_year(
+    monkeypatch: pytest.MonkeyPatch, client: httpx.AsyncClient
+) -> None:
+    calls: list[tuple[str, str]] = []
+    _serve_paths(
+        monkeypatch,
+        {
+            "Fatturazione_2026/fatturazione_results_2026.json": FAT,
+            "Fatturazione_2025/fatturazione_results_2025.json": FAT_2025,
+        },
+        calls,
+    )
+    response = await client.get("/api/v1/pagopa-in-numeri/domains/fatturazione?year=2025")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["domains"][0]["year"] == 2025
+    assert body["years"] == {"fatturazione": [2026, 2025]}
+    assert body["datasets"]["transazioni_fatturabili"]["rows"] == [{"n": 2025}]
+    assert SAS not in response.text
+
+    # an earlier year without a file is reported as missing, not as an error
+    monkeypatch.setattr(settings, "pbtn_yearly_first_year", 2024)
+    empty = await client.get("/api/v1/pagopa-in-numeri/domains/fatturazione?year=2024")
+    assert empty.status_code == 200
+    assert empty.json()["domains"][0]["missing"] is True
+
+    assert (await client.get("/api/v1/pagopa-in-numeri/domains/gpd?year=2025")).status_code == 404
+    assert (
+        await client.get("/api/v1/pagopa-in-numeri/domains/fatturazione?year=2023")
+    ).status_code == 404
+    assert (
+        await client.get("/api/v1/pagopa-in-numeri/domains/fatturazione?year=2030")
+    ).status_code == 404
+
+
+async def test_full_snapshot_exposes_years_in_the_api(
+    monkeypatch: pytest.MonkeyPatch, client: httpx.AsyncClient
+) -> None:
+    calls: list[str] = []
+    _serve(monkeypatch, {"biz_event_results.json": DATA}, calls)
+    body = (await client.get("/api/v1/pagopa-in-numeri")).json()
+    assert body["years"] == {}
+    assert body["domains"][0]["year"] is None

@@ -154,9 +154,18 @@ class Settings(BaseSettings):
     # Virtual folder inside the container where the job writes the files ("" = container root).
     pbtn_blob_prefix: str = "dp-pagopa-by-the-numbers/"
     # Comma-separated domains; each has a data blob and an optional queries blob (SQL only).
-    pbtn_domains: str = "biz_event,panoramica,fatturazione,gpd,gpd_top_10_enti,pan_top_10_enti,psp_kpi"
+    # When two domains write the same query-data-id the first one wins: panoramica comes first so
+    # the totals repeated by biz_event and gpd are always read from the same file.
+    pbtn_domains: str = "panoramica,biz_event,fatturazione,gpd,gpd_top_10_enti,pan_top_10_enti,psp_kpi"
     pbtn_queries_blob_pattern: str = "queries_{domain}.json"
     pbtn_data_blob_pattern: str = "{domain}_results.json"
+    # Domains written once per year in their own folder (e.g. Fatturazione_2026/...). {Domain} is
+    # the domain with a capital initial. The page reads the latest year and can go back to the
+    # first one; the queries blob is looked up in the year folder first, then at the prefix root.
+    pbtn_yearly_domains: str = "fatturazione"
+    pbtn_yearly_data_blob_pattern: str = "{Domain}_{year}/{domain}_results_{year}.json"
+    pbtn_yearly_queries_blob_pattern: str = "{Domain}_{year}/queries_{domain}_{year}.json"
+    pbtn_yearly_first_year: int = 2026
     pbtn_cache_ttl_s: float = 900.0
     # Development only: read the JSON files from this local folder instead of Blob Storage.
     pbtn_local_dir: str = ""
@@ -165,6 +174,10 @@ class Settings(BaseSettings):
     @property
     def pbtn_domain_list(self) -> list[str]:
         return [part.strip() for part in self.pbtn_domains.split(",") if part.strip()]
+
+    @property
+    def pbtn_yearly_domain_list(self) -> list[str]:
+        return [part.strip() for part in self.pbtn_yearly_domains.split(",") if part.strip()]
 
     superset_main_dashboard_id: str = "1"
     superset_url: str = "http://localhost:8088"

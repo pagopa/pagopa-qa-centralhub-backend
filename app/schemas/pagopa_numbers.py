@@ -25,9 +25,12 @@ class PbtnDomainStatusOut(BaseModel):
     data_updated_at: datetime | None
     error: str | None
     missing: bool = False
+    year: int | None = None
 
 
 class PbtnSnapshotOut(BaseModel):
     fetched_at: datetime
     domains: list[PbtnDomainStatusOut]
     datasets: dict[str, PbtnDatasetOut]
+    # Years with a data file, newest first, for the domains written once per year.
+    years: dict[str, list[int]] = {}
